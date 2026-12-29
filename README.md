@@ -26,7 +26,7 @@
 
 1. **纯 Antigravity 零配置独立模式（无需安装 DSH）**：
    - 未检测到既有 `~/.dsh/memory` 时，自动在 Antigravity 插件持久化目录（优先读取环境变量 `PLUGIN_DATA`，默认 `~/.gemini/antigravity/plugin_data/prime-memory/memory`）初始化完整的 SQLite WAL + FTS5 分层记忆库。
-   - 依赖由插件自身安装目录（`npm install` / `node scripts/setup.mjs`）提供，开箱即可使用全部记忆、跨会话检索、灵魂人设与 MCP App 工作台能力。
+   - 首次启动会自动将运行时依赖（`dsh-prime-memory` 与 `@deepseek-ai/cordis`）静默安装到 `$PLUGIN_DATA/runtime/`（也可手动执行 `node ./scripts/setup.mjs --target=data` 预装），开箱即可使用全部记忆、跨会话检索、灵魂人设与 MCP App 工作台能力。
 2. **自动兼容共享模式（检测到既有 DSH 记忆库）**：
    - 若本机已存在 `~/.dsh/memory`（或通过 `DSH_HOME` / `config.json` 指定），自动原地挂载复用既有 `memory.db`、L2 场景文档、L3 双域画像与本地向量模型，实现双端记忆互通。
 
@@ -87,12 +87,15 @@
 https://github.com/Smilucifer/agy-prime-memory
 ```
 
-安装完成后，进入插件根目录（AGY Market 常见安装目录为 `~/.gemini/config/plugins/smilucifer--agy-prime-memory` 或对应插件目录），执行一次依赖初始化即可（仓库已包含预构建的单文件 `dist/app.html`，无需重新构建 UI）：
+安装完成后即可直接重启 Antigravity 使用（仓库已包含预构建的单文件 `dist/app.html`，无需重新构建 UI）：**首次启动插件会自动静默将运行时依赖安装到 `$PLUGIN_DATA/runtime/`**（零手动命令开箱即用，升级插件不会丢失依赖）。
+
+如需提前预装或在网络受限环境下手动排查，也可在插件根目录（AGY Market 常见安装目录为 `~/.gemini/config/plugins/smilucifer--agy-prime-memory` 或对应插件目录）执行初始化脚本：
 
 ```bash
-node ./scripts/setup.mjs
-# 或将运行时依赖安装到持久化数据目录（升级插件不丢依赖）：
+# 将运行时依赖安装到持久化数据目录（升级插件不丢依赖，与首启自动补装位置一致）：
 node ./scripts/setup.mjs --target=data
+# 或安装到插件根目录：
+node ./scripts/setup.mjs
 # 也可直接执行
 npm install
 ```
@@ -101,18 +104,22 @@ npm install
 
 ### 方式 B：手动克隆到插件目录
 
+克隆后直接重启 Antigravity 即可在首次启动时自动静默将运行时依赖安装到 `$PLUGIN_DATA/runtime/`；也可在克隆后按需执行 `node ./scripts/setup.mjs --target=data`（或 `node scripts/setup.mjs`）提前预装：
+
 **Windows (PowerShell)**：
 ```powershell
 git clone https://github.com/Smilucifer/agy-prime-memory.git "$env:USERPROFILE\.gemini\config\plugins\prime-memory"
+# 可选：提前预装运行态依赖（不执行也会在首次启动插件时自动安装到 $PLUGIN_DATA/runtime/）
 cd "$env:USERPROFILE\.gemini\config\plugins\prime-memory"
-node scripts/setup.mjs
+node ./scripts/setup.mjs --target=data
 ```
 
 **macOS / Linux**：
 ```bash
 git clone https://github.com/Smilucifer/agy-prime-memory.git ~/.gemini/config/plugins/prime-memory
+# 可选：提前预装运行态依赖（不执行也会在首次启动插件时自动安装到 $PLUGIN_DATA/runtime/）
 cd ~/.gemini/config/plugins/prime-memory
-node scripts/setup.mjs
+node ./scripts/setup.mjs --target=data
 ```
 
 > **无 DSH 时的数据持久化位置**：当本机未安装 DSH 时，记忆数据库（`memory.db`）、场景与画像文件及跨会话索引默认持久化在 Antigravity 分配的 `PLUGIN_DATA` 目录（回退为 `~/.gemini/antigravity/plugin_data/prime-memory/`），插件升级或重装代码目录不会丢失历史记忆。
@@ -188,7 +195,8 @@ cp config.example.json config.json
 | 环境变量 | 作用说明 |
 | :--- | :--- |
 | `AGY_PRIME_MEMORY_CONFIG` | 显式指定 `config.json` 绝对路径（最高优先级） |
-| `PLUGIN_DATA` | Antigravity 宿主传入的插件持久化数据目录，无 DSH 时存放独立记忆库、工作台保存的 `config.json` 与跨会话索引 |
+| `AGY_PRIME_MEMORY_AUTO_SETUP` | 设为 `0` 时禁用首启自动安装运行态依赖（默认首次启动自动静默安装到 `$PLUGIN_DATA/runtime/`） |
+| `PLUGIN_DATA` | Antigravity 宿主传入的插件持久化数据目录，无 DSH 时存放独立记忆库、首启自动安装的 `runtime/` 依赖目录、工作台保存的 `config.json` 与跨会话索引 |
 | `PLUGIN_ROOT` | Antigravity 宿主传入的插件代码根目录，用于解析 `$PLUGIN_ROOT/config.json` 与插件内依赖 |
 | `DSH_HOME` | 自定义既有 DSH 根目录（默认 `~/.dsh`），用于共享模式路径解析 |
 | `PRIME_MEMORY_BYPASS` | 设为 `1` 时跳过全部 Hook 注入并以极简旁路模式运行 MCP（防蒸馏递归） |
@@ -211,7 +219,8 @@ agy-prime-memory/
 │   ├── setup.mjs                # 独立运行依赖初始化脚本
 │   └── build-ui.mjs             # 单文件 UI 构建脚本
 ├── src/
-│   ├── boot.mjs                 # 跨平台 ESM Shim + MCP Server 生产启动入口
+│   ├── boot.mjs                 # 跨平台 ESM Shim + 首启依赖自动补装 + MCP Server 生产启动入口
+│   ├── runtime-setup.mjs        # 运行态依赖首启自动补装与 setup 共享模块
 │   ├── esm-shim.mjs             # 跨平台 ESM 模块解析垫片（兼容 dsh-prime-memory 依赖）
 │   ├── esm-shim-register.mjs    # Node module.register 启动注册入口
 │   ├── server.mjs               # MCP stdio Server + 本地 Hook/API HTTP Daemon

@@ -74,7 +74,7 @@ function loadHookConfig() {
   let excludedWorkspaces = [];
   try {
     if (fs.existsSync(cfgPath)) {
-      const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+      const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8').replace(/^\uFEFF/, ''));
       if (typeof cfg?.dshMemoryDir === 'string' && cfg.dshMemoryDir.trim()) {
         memDir = path.resolve(expandHome(cfg.dshMemoryDir.trim()));
       }

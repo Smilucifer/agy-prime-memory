@@ -7,6 +7,7 @@ import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import * as agyProxy from '../src/agy-llm-proxy.mjs';
 import { resolveConfigPath } from '../src/config.mjs';
+import { ensureRuntimeInstalledForBoot, writeRuntimeReadyMarker } from '../src/runtime-setup.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const BOOT_SCRIPT = path.join(ROOT, 'src', 'boot.mjs');
@@ -225,6 +226,213 @@ async function main() {
       process.chdir(prevCwd);
     }
     console.log('0b. validateAgyBin / resolveAgyBin metacharacter, fail-closed & relative path guards OK');
+  }
+
+  // 0c. Unit regression: ensureRuntimeInstalledForBoot() offline guards & stale lock recovery
+  {
+    const bootTmpData = path.join(tmpRoot, 'boot-auto-setup-data');
+    const bootExplicitCfg = path.join(tmpRoot, 'boot-explicit-pkg-config.json');
+    const bootEmptyCfg = path.join(tmpRoot, 'boot-empty-pkg-config.json');
+    fs.mkdirSync(bootTmpData, { recursive: true });
+    fs.writeFileSync(
+      bootExplicitCfg,
+      JSON.stringify({ dshPrimeMemoryPkg: path.join(tmpRoot, 'custom-pkg') }, null, 2),
+      'utf8',
+    );
+    fs.writeFileSync(bootEmptyCfg, JSON.stringify({ dshPrimeMemoryPkg: '' }, null, 2), 'utf8');
+
+    const prevBypass = process.env.PRIME_MEMORY_BYPASS;
+    const prevAutoSetup = process.env.AGY_PRIME_MEMORY_AUTO_SETUP;
+    const prevCfgEnv = process.env.AGY_PRIME_MEMORY_CONFIG;
+    const prevDataEnv = process.env.PLUGIN_DATA;
+    try {
+      process.env.PLUGIN_DATA = bootTmpData;
+      process.env.AGY_PRIME_MEMORY_CONFIG = bootEmptyCfg;
+
+      // 1) PRIME_MEMORY_BYPASS=1 -> bypass
+      process.env.PRIME_MEMORY_BYPASS = '1';
+      delete process.env.AGY_PRIME_MEMORY_AUTO_SETUP;
+      const bypassRes = await ensureRuntimeInstalledForBoot({
+        isAlreadyInstalled: () => false,
+        installer: () => {
+          throw new Error('installer must not run when PRIME_MEMORY_BYPASS=1');
+        },
+      });
+      assert.equal(bypassRes.action, 'bypass');
+
+      // 2) AGY_PRIME_MEMORY_AUTO_SETUP=0 -> disabled
+      delete process.env.PRIME_MEMORY_BYPASS;
+      process.env.AGY_PRIME_MEMORY_AUTO_SETUP = '0';
+      const disabledRes = await ensureRuntimeInstalledForBoot({
+        isAlreadyInstalled: () => false,
+        installer: () => {
+          throw new Error('installer must not run when AGY_PRIME_MEMORY_AUTO_SETUP=0');
+        },
+      });
+      assert.equal(disabledRes.action, 'disabled');
+
+      // 3) Explicit non-empty dshPrimeMemoryPkg in config -> explicit-config
+      delete process.env.AGY_PRIME_MEMORY_AUTO_SETUP;
+      process.env.AGY_PRIME_MEMORY_CONFIG = bootExplicitCfg;
+      const explicitRes = await ensureRuntimeInstalledForBoot({
+        isAlreadyInstalled: () => false,
+        installer: () => {
+          throw new Error('installer must not run when dshPrimeMemoryPkg is explicitly configured');
+        },
+      });
+      assert.equal(explicitRes.action, 'explicit-config');
+
+      // 4) Invalid JSON config.json -> invalid-config (must not auto-install)
+      const bootBadCfg = path.join(tmpRoot, 'boot-bad-config.json');
+      fs.writeFileSync(bootBadCfg, '{ broken json', 'utf8');
+      process.env.AGY_PRIME_MEMORY_CONFIG = bootBadCfg;
+      const badCfgRes = await ensureRuntimeInstalledForBoot({
+        isAlreadyInstalled: () => false,
+        installer: () => {
+          throw new Error('installer must not run when config.json is invalid JSON');
+        },
+      });
+      assert.equal(badCfgRes.action, 'invalid-config');
+
+      // 5) Stale .setup.lock (>240s) must be cleared atomically without deadlock and cleaned up in finally
+      process.env.AGY_PRIME_MEMORY_CONFIG = bootEmptyCfg;
+      const runtimeDir = path.join(bootTmpData, 'runtime');
+      const lockPath = path.join(runtimeDir, '.setup.lock');
+      fs.mkdirSync(runtimeDir, { recursive: true });
+      fs.writeFileSync(lockPath, JSON.stringify({ pid: 999999, timestamp: '2020-01-01T00:00:00.000Z' }), 'utf8');
+      const staleTime = new Date(Date.now() - 300_000);
+      fs.utimesSync(lockPath, staleTime, staleTime);
+
+      let installerCalls = 0;
+      const installedRes = await ensureRuntimeInstalledForBoot({
+        isAlreadyInstalled: () => false,
+        installer: (targetDir) => {
+          installerCalls += 1;
+          assert.equal(path.resolve(targetDir), path.resolve(runtimeDir));
+          const entry = path.join(targetDir, 'node_modules', 'dsh-prime-memory', 'dist', 'index.js');
+          const cordisPkg = path.join(targetDir, 'node_modules', '@deepseek-ai', 'cordis', 'package.json');
+          fs.mkdirSync(path.dirname(entry), { recursive: true });
+          fs.mkdirSync(path.dirname(cordisPkg), { recursive: true });
+          fs.writeFileSync(entry, 'export {};\n', 'utf8');
+          fs.writeFileSync(cordisPkg, '{"name":"@deepseek-ai/cordis"}\n', 'utf8');
+        },
+      });
+      assert.equal(installedRes.action, 'installed');
+      assert.equal(
+        path.resolve(installedRes.pkgDir),
+        path.resolve(path.join(runtimeDir, 'node_modules', 'dsh-prime-memory')),
+      );
+      assert.equal(installerCalls, 1, 'Offline mock installer should be called exactly once');
+      assert.equal(fs.existsSync(path.join(runtimeDir, '.runtime-ready.json')), true, 'Ready marker must be written');
+      assert.equal(fs.existsSync(lockPath), false, 'Stale lock file must be cleaned up after setup');
+
+      // 6) Live lock wait: waiter must NOT short-circuit on partial dist/index.js until .runtime-ready.json appears
+      const partialData = path.join(tmpRoot, 'boot-live-lock-data');
+      const partialRuntime = path.join(partialData, 'runtime');
+      const partialEntry = path.join(partialRuntime, 'node_modules', 'dsh-prime-memory', 'dist', 'index.js');
+      const partialCordis = path.join(partialRuntime, 'node_modules', '@deepseek-ai', 'cordis', 'package.json');
+      const partialLock = path.join(partialRuntime, '.setup.lock');
+      fs.mkdirSync(path.dirname(partialEntry), { recursive: true });
+      fs.writeFileSync(partialEntry, 'export {};\n', 'utf8');
+      fs.writeFileSync(partialLock, JSON.stringify({ pid: process.pid, timestamp: new Date().toISOString() }), 'utf8');
+
+      process.env.PLUGIN_DATA = partialData;
+      let waiterInstallerCalled = false;
+      let peerFinished = false;
+      setTimeout(() => {
+        fs.mkdirSync(path.dirname(partialCordis), { recursive: true });
+        fs.writeFileSync(partialCordis, '{"name":"@deepseek-ai/cordis"}\n', 'utf8');
+        writeRuntimeReadyMarker(partialRuntime);
+        peerFinished = true;
+        try {
+          fs.unlinkSync(partialLock);
+        } catch {}
+      }, 120);
+      const waitRes = await ensureRuntimeInstalledForBoot({
+        isAlreadyInstalled: () => false,
+        lockPollIntervalMs: 30,
+        lockWaitMaxMs: 3000,
+        installer: () => {
+          waiterInstallerCalled = true;
+        },
+      });
+      assert.equal(waitRes.action, 'already-installed');
+      assert.equal(waiterInstallerCalled, false, 'Waiter must not re-run installer once peer finishes');
+      assert.equal(peerFinished, true, 'Waiter must wait for peer ready marker instead of partial dist/index.js');
+
+      // 7) Force-reinstall lock gate: even if old .runtime-ready.json exists on disk while .setup.lock is held,
+      //    outer fast-path must NOT bypass the lock (default real detection path, no isAlreadyInstalled mock!)
+      const prevDshHome = process.env.DSH_HOME;
+      const prevPluginRoot = process.env.PLUGIN_ROOT;
+      try {
+        process.env.DSH_HOME = path.join(tmpRoot, 'nonexistent-dsh-home');
+        process.env.PLUGIN_ROOT = path.join(tmpRoot, 'nonexistent-plugin-root');
+        const forceData = path.join(tmpRoot, 'boot-force-lock-data');
+        const forceRuntime = path.join(forceData, 'runtime');
+        const forceEntry = path.join(forceRuntime, 'node_modules', 'dsh-prime-memory', 'dist', 'index.js');
+        const forceCordis = path.join(forceRuntime, 'node_modules', '@deepseek-ai', 'cordis', 'package.json');
+        const forceLock = path.join(forceRuntime, '.setup.lock');
+        fs.mkdirSync(path.dirname(forceEntry), { recursive: true });
+        fs.mkdirSync(path.dirname(forceCordis), { recursive: true });
+        fs.writeFileSync(forceEntry, 'export {};\n', 'utf8');
+        fs.writeFileSync(forceCordis, '{"name":"@deepseek-ai/cordis"}\n', 'utf8');
+        writeRuntimeReadyMarker(forceRuntime);
+        fs.writeFileSync(forceLock, JSON.stringify({ pid: process.pid, timestamp: new Date().toISOString() }), 'utf8');
+
+        process.env.PLUGIN_DATA = forceData;
+        let forcePeerDone = false;
+        let forceWaiterRanInstaller = false;
+        setTimeout(() => {
+          forcePeerDone = true;
+          try {
+            fs.unlinkSync(forceLock);
+          } catch {}
+        }, 100);
+        const forceWaitRes = await ensureRuntimeInstalledForBoot({
+          lockPollIntervalMs: 25,
+          lockWaitMaxMs: 3000,
+          installer: () => {
+            forceWaiterRanInstaller = true;
+          },
+        });
+        assert.equal(forceWaitRes.action, 'already-installed');
+        assert.equal(forcePeerDone, true, 'Boot must wait for active .setup.lock even when stale ready marker is present');
+        assert.equal(forceWaiterRanInstaller, false);
+
+        // 8) UTF-8 BOM config.json must still enforce excludedWorkspaces in hook-client.mjs
+        const bomCfgPath = path.join(tmpRoot, 'bom-config.json');
+        const bomExcluded = path.join(tmpRoot, 'secret-bom-workspace');
+        fs.writeFileSync(
+          bomCfgPath,
+          `\uFEFF${JSON.stringify({ dshMemoryDir: path.join(tmpRoot, 'bom-mem'), excludedWorkspaces: [bomExcluded] }, null, 2)}`,
+          'utf8',
+        );
+        const bomHook = await runHookClient(
+          'pre-invocation',
+          { conversationId: 'bom-conv', invocationNum: 0, workspacePaths: [bomExcluded], lastUserInput: 'test' },
+          { AGY_PRIME_MEMORY_CONFIG: bomCfgPath },
+        );
+        assert.equal(bomHook.code, 0);
+        assert.equal(bomHook.stdout, '{}', 'BOM config.json must not break hook-client excludedWorkspaces');
+      } finally {
+        if (prevDshHome === undefined) delete process.env.DSH_HOME;
+        else process.env.DSH_HOME = prevDshHome;
+        if (prevPluginRoot === undefined) delete process.env.PLUGIN_ROOT;
+        else process.env.PLUGIN_ROOT = prevPluginRoot;
+      }
+
+      process.env.PLUGIN_DATA = bootTmpData;
+    } finally {
+      if (prevBypass === undefined) delete process.env.PRIME_MEMORY_BYPASS;
+      else process.env.PRIME_MEMORY_BYPASS = prevBypass;
+      if (prevAutoSetup === undefined) delete process.env.AGY_PRIME_MEMORY_AUTO_SETUP;
+      else process.env.AGY_PRIME_MEMORY_AUTO_SETUP = prevAutoSetup;
+      if (prevCfgEnv === undefined) delete process.env.AGY_PRIME_MEMORY_CONFIG;
+      else process.env.AGY_PRIME_MEMORY_CONFIG = prevCfgEnv;
+      if (prevDataEnv === undefined) delete process.env.PLUGIN_DATA;
+      else process.env.PLUGIN_DATA = prevDataEnv;
+    }
+    console.log('0c. ensureRuntimeInstalledForBoot() bypass, disabled, explicit-config & stale-lock guards OK');
   }
 
   // Deliberately leave dshPrimeMemoryPkg as "" to cover empty-string auto-resolution regression

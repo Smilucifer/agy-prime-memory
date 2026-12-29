@@ -1266,7 +1266,7 @@ main().catch((err) => {
       `[agy-prime-memory] Startup failed: core engine package (dsh-prime-memory) is missing or incomplete.\n` +
         `[agy-prime-memory] Details: ${err?.message || err}\n` +
         `[agy-prime-memory] Fix:\n` +
-        `  1. Run \`npm install\` or \`node scripts/setup.mjs\` in the plugin directory; or\n` +
+        `  1. Run \`npm install\` or \`node ./scripts/setup.mjs --target=data\` in the plugin directory; or\n` +
         `  2. Set \`dshPrimeMemoryPkg\` in config.json to a valid dsh-prime-memory installation path.\n`,
     );
   } else {

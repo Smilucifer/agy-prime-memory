@@ -339,7 +339,7 @@ export class PrimeMemoryEngine {
     if (!fs.existsSync(pkgEntry)) {
       const err = new Error(
         `Prime Memory 核心引擎 (dsh-prime-memory) 未就绪：未找到 ${pkgEntry}。` +
-          `请在插件目录执行 \`npm install\` 或 \`node scripts/setup.mjs\` 完成独立安装，` +
+          `请在插件目录执行 \`npm install\` 或 \`node ./scripts/setup.mjs --target=data\` 完成独立安装，` +
           `或在 config.json 中将 \`dshPrimeMemoryPkg\` 指向已安装的 dsh-prime-memory 目录。`,
       );
       err.code = 'ENGINE_PACKAGE_MISSING';
@@ -1004,7 +1004,7 @@ export class PrimeMemoryEngine {
     let diskCfg = {};
     try {
       if (fs.existsSync(cfgPath)) {
-        const parsedDisk = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+        const parsedDisk = JSON.parse(fs.readFileSync(cfgPath, 'utf8').replace(/^\uFEFF/, ''));
         if (parsedDisk && typeof parsedDisk === 'object' && !Array.isArray(parsedDisk)) {
           diskCfg = parsedDisk;
         }

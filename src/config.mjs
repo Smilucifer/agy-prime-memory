@@ -82,20 +82,25 @@ export function resolveDefaultPkgDir() {
       'node_modules',
       'dsh-prime-memory',
     );
-    if (rootCandidate !== repoCandidate) {
+    if (!isSamePath(rootCandidate, repoCandidate)) {
       candidates.push(rootCandidate);
     }
   }
 
+  const runtimeDir = path.join(resolvePluginDataDir(), 'runtime');
+  const runtimeCandidate = path.join(runtimeDir, 'node_modules', 'dsh-prime-memory');
   candidates.push(
-    path.join(resolvePluginDataDir(), 'runtime', 'node_modules', 'dsh-prime-memory'),
+    runtimeCandidate,
     path.join(resolveDshHome(), 'profiles', 'desktop', 'node_modules', 'dsh-prime-memory'),
   );
 
   for (const candidate of candidates) {
-    if (fs.existsSync(path.join(candidate, 'dist', 'index.js'))) {
-      return candidate;
+    if (!fs.existsSync(path.join(candidate, 'dist', 'index.js'))) continue;
+    if (isSamePath(candidate, runtimeCandidate)) {
+      const cordisPkg = path.join(runtimeDir, 'node_modules', '@deepseek-ai', 'cordis', 'package.json');
+      if (!fs.existsSync(cordisPkg)) continue;
     }
+    return candidate;
   }
   return repoCandidate;
 }
@@ -241,7 +246,7 @@ export function loadPluginConfig() {
   let userCfg = {};
   try {
     if (fs.existsSync(cfgPath)) {
-      userCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+      userCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8').replace(/^\uFEFF/, ''));
     }
   } catch (err) {
     process.stderr.write(`[agy-prime-memory] Failed to parse config ${cfgPath}: ${err.message}\n`);
