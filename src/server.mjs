@@ -21,6 +21,46 @@ const APP_MIME = 'text/html;profile=mcp-app';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_APP_HTML_PATH = path.resolve(__dirname, '..', 'dist', 'app.html');
 
+let _cachedCodeVersion = null;
+export function computeCodeVersion() {
+  if (
+    typeof process.env.AGY_PRIME_MEMORY_CODE_VERSION === 'string' &&
+    process.env.AGY_PRIME_MEMORY_CODE_VERSION.trim()
+  ) {
+    return process.env.AGY_PRIME_MEMORY_CODE_VERSION.trim();
+  }
+  let pkgVersion = SERVER_INFO.version;
+  const hash = crypto.createHash('sha256');
+  const pkgPath = path.resolve(__dirname, '..', 'package.json');
+  try {
+    const pkgRaw = fs.readFileSync(pkgPath, 'utf8');
+    const parsed = JSON.parse(pkgRaw);
+    if (typeof parsed?.version === 'string' && parsed.version.trim()) {
+      pkgVersion = parsed.version.trim();
+    }
+  } catch {
+    // fall back to SERVER_INFO.version
+  }
+  hash.update(`pkg:${pkgVersion}\n`);
+  for (const rel of ['server.mjs', 'engine.mjs', 'daemon.mjs']) {
+    const filePath = path.resolve(__dirname, rel);
+    try {
+      const st = fs.statSync(filePath);
+      hash.update(`${rel}:${st.size}:${Math.floor(st.mtimeMs)}\n`);
+    } catch {
+      hash.update(`${rel}:missing\n`);
+    }
+  }
+  return `${pkgVersion}-${hash.digest('hex').slice(0, 16)}`;
+}
+
+export function getCodeVersion() {
+  if (!_cachedCodeVersion || process.env.AGY_PRIME_MEMORY_CODE_VERSION) {
+    _cachedCodeVersion = computeCodeVersion();
+  }
+  return _cachedCodeVersion;
+}
+
 const APP_ONLY_META = { ui: { visibility: ['app'] } };
 
 const DASHBOARD_TOOL_META = {
@@ -893,7 +933,38 @@ export async function probeHealthyDaemon(daemonFile, timeoutMs = 1500) {
     if (!resp.ok) return null;
     const health = await resp.json();
     if (health?.ok === true && health?.ready === true) {
-      return { ...info, health };
+      const runningCodeVersion =
+        (typeof health.codeVersion === 'string' && health.codeVersion.trim()) ||
+        (typeof info.codeVersion === 'string' && info.codeVersion.trim()) ||
+        '';
+      const localCodeVersion = getCodeVersion();
+      if (
+        runningCodeVersion &&
+        runningCodeVersion !== localCodeVersion &&
+        process.env.AGY_PRIME_MEMORY_AUTO_RESTART !== '0'
+      ) {
+        try {
+          await fetch(`http://${host}:${info.port}/api/v1/shutdown`, {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${info.token}`,
+            },
+            signal: AbortSignal.timeout(Math.min(timeoutMs, 1500)),
+          });
+        } catch {
+          // ignore shutdown probe failure
+        }
+        const stopDeadline = Date.now() + 2500;
+        while (Date.now() < stopDeadline) {
+          const pidAlive = Number.isInteger(info.pid) ? isPidAlive(info.pid) : false;
+          const curDesc = readDaemonDescriptor(daemonFile);
+          const stillSame = curDesc && curDesc.pid === info.pid && curDesc.port === info.port;
+          if (!pidAlive && !stillSame) break;
+          await new Promise((r) => setTimeout(r, 100));
+        }
+        return null;
+      }
+      return { ...info, ...(runningCodeVersion ? { codeVersion: runningCodeVersion } : {}), health };
     }
     return null;
   } catch {
@@ -1333,9 +1404,11 @@ export async function startDaemonEngineServer({ cfg = loadPluginConfig(), httpOn
   const engine = new PrimeMemoryEngine(cfg);
   const listenHost = normalizeListenHost(cfg.daemon?.host, engine.logger);
   const startedAt = Date.now();
+  const codeVersion = getCodeVersion();
 
   let boundPort = 0;
   let writeDaemonState = () => {};
+  let requestShutdown = null;
 
   const httpServer = http.createServer(async (req, res) => {
     try {
@@ -1375,7 +1448,19 @@ export async function startDaemonEngineServer({ cfg = loadPluginConfig(), httpOn
       }
 
       if (req.method === 'GET' && (url.pathname === '/health' || url.pathname === '/api/v1/self-check')) {
-        return sendJson(res, 200, engine.getSelfCheck());
+        return sendJson(res, 200, { ...engine.getSelfCheck(), codeVersion });
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/v1/shutdown') {
+        sendJson(res, 200, { ok: true, shuttingDown: true });
+        setImmediate(() => {
+          try {
+            requestShutdown?.();
+          } catch {
+            // ignore
+          }
+        });
+        return;
       }
 
       if (req.method === 'POST' && url.pathname === '/api/v1/tool') {
@@ -1547,6 +1632,7 @@ export async function startDaemonEngineServer({ cfg = loadPluginConfig(), httpOn
           token,
           pid: process.pid,
           ready: Boolean(engine.ready),
+          codeVersion,
           configPath: sc.configPath,
           dshMemoryDir: sc.dshMemoryDir,
           soulDataDir: sc.soulDataDir,
@@ -1612,6 +1698,7 @@ export async function startDaemonEngineServer({ cfg = loadPluginConfig(), httpOn
       process.exit(0);
     }
   };
+  requestShutdown = () => void shutdown({ exitProcess: true });
 
   process.on('SIGINT', () => void shutdown());
   process.on('SIGTERM', () => void shutdown());

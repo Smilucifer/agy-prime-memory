@@ -70,6 +70,7 @@ async function runDaemon() {
     probeHealthyDaemon,
     waitForHealthyDaemon,
     isPidAlive,
+    getCodeVersion,
     handleFatalStartupError,
   } = await import('./server.mjs');
 
@@ -78,11 +79,11 @@ async function runDaemon() {
     fs.mkdirSync(cfg.dshMemoryDir, { recursive: true });
     const lockFile = cfg._lockFile || path.join(cfg.dshMemoryDir, 'agy-prime-memory-daemon.lock');
 
-    // Fast path: an active healthy daemon is already serving.
+    // Fast path: an active healthy daemon is already serving (probeHealthyDaemon auto-restarts on codeVersion mismatch).
     const existing = await probeHealthyDaemon(cfg._daemonFile, 1200);
     if (existing) {
       process.stderr.write(
-        `[agy-prime-memory] Singleton daemon already alive (pid=${existing.pid}, port=${existing.port}); exiting cleanly.\n`,
+        `[agy-prime-memory] Singleton daemon already alive (pid=${existing.pid}, port=${existing.port}, codeVersion=${existing.codeVersion || getCodeVersion()}); exiting cleanly.\n`,
       );
       process.exit(0);
     }
