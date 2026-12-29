@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "prime-memory": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/src/boot.mjs"
+      ]
+    }
+  }
+}

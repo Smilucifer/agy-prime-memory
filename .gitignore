@@ -1,0 +1,17 @@
+node_modules/
+config.json
+souls/
+*.log
+*.jsonl
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.tmp*
+*.lock
+.env
+.env.*
+agy-prime-memory-daemon.json
+agy-transcript-cursors.json
+.DS_Store
+Thumbs.db

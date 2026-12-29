@@ -1,0 +1,48 @@
+{
+  "name": "agy-prime-memory",
+  "version": "0.3.0",
+  "type": "module",
+  "license": "MIT",
+  "description": "Standalone Antigravity long-term memory plugin powered by dsh-prime-memory (L0-L3 tiered memory, local embeddinggemma-300m or remote embeddings, hybrid FTS5+vector recall, session search, soul persona engine, interactive MCP App workbench, and async distillation via agy-cli or OpenAI-compatible API).",
+  "author": {
+    "name": "Smilucifer",
+    "url": "https://github.com/Smilucifer"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Smilucifer/agy-prime-memory.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Smilucifer/agy-prime-memory/issues"
+  },
+  "homepage": "https://github.com/Smilucifer/agy-prime-memory#readme",
+  "keywords": [
+    "antigravity",
+    "mcp",
+    "memory",
+    "sqlite",
+    "fts5",
+    "embedding",
+    "plugin"
+  ],
+  "engines": {
+    "node": ">=22.16.0"
+  },
+  "scripts": {
+    "setup": "node ./scripts/setup.mjs",
+    "build:ui": "node ./scripts/build-ui.mjs",
+    "test": "node --import ./src/esm-shim-register.mjs ./test/verify.mjs",
+    "test:app": "node --import ./src/esm-shim-register.mjs ./test/verify-app.mjs",
+    "test:sessions": "node --import ./src/esm-shim-register.mjs ./test/verify-sessions.mjs",
+    "test:soul": "node --import ./src/esm-shim-register.mjs ./test/verify-soul.mjs",
+    "test:external": "node ./test/verify-external-api.mjs"
+  },
+  "dependencies": {
+    "@deepseek-ai/cordis": "^4.3.0",
+    "dsh-prime-memory": "^0.37.1"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/ext-apps": "^2.2.0",
+    "esbuild": "^0.28.2"
+  }
+}

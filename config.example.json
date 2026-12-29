@@ -1,0 +1,73 @@
+{
+  "dshMemoryDir": "",
+  "dshPrimeMemoryPkg": "",
+  "mode": "auto",
+  "excludedWorkspaces": [],
+  "daemon": {
+    "host": "127.0.0.1",
+    "port": 0,
+    "logFile": ""
+  },
+  "recall": {
+    "enabled": true,
+    "includePersona": true,
+    "includeSceneNav": true,
+    "maxResults": 6,
+    "scoreThreshold": 0.25,
+    "maxCharsPerMemory": 600,
+    "maxTotalRecallChars": 4000,
+    "timeoutMs": 1400,
+    "decayHalfLifeDays": 30
+  },
+  "distill": {
+    "enabled": true,
+    "backend": "agy-cli",
+    "minMessages": 4,
+    "idleSeconds": 180,
+    "maxInputChars": 48000,
+    "agyCli": {
+      "bin": "",
+      "model": "gemini-4-hydrogen-low",
+      "effort": "low",
+      "timeoutMs": 120000,
+      "autoCleanConversations": true
+    },
+    "direct": {
+      "baseURL": "https://api.deepseek.com/v1",
+      "apiKey": "",
+      "model": "deepseek-chat",
+      "temperature": 0,
+      "timeoutMs": 120000
+    }
+  },
+  "embedding": {
+    "mirror": "https://hf-mirror.com",
+    "proxy": "",
+    "allowLocalModels": true,
+    "remote": {
+      "enabled": false,
+      "baseURL": "",
+      "apiKey": "",
+      "model": "",
+      "dimensions": 0,
+      "inputType": ""
+    }
+  },
+  "soul": {
+    "enabled": true,
+    "dataDir": "",
+    "userName": "",
+    "applyToSubagents": false,
+    "periodicAnchorTurns": 12,
+    "reinjectOnCompact": true,
+    "temporalAwareness": true,
+    "reunionGapMinutes": 240,
+    "chatBadgeStyle": "none"
+  },
+  "sessions": {
+    "enabled": true,
+    "includeDsh": true,
+    "dbPath": "",
+    "syncIntervalMs": 20000
+  }
+}
