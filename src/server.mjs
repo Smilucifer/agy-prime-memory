@@ -939,20 +939,30 @@ export async function probeHealthyDaemon(daemonFile, timeoutMs = 1500) {
         '';
       const localCodeVersion = getCodeVersion();
       if (
-        runningCodeVersion &&
         runningCodeVersion !== localCodeVersion &&
         process.env.AGY_PRIME_MEMORY_AUTO_RESTART !== '0'
       ) {
+        let shutdownOk = false;
         try {
-          await fetch(`http://${host}:${info.port}/api/v1/shutdown`, {
+          const shutdownResp = await fetch(`http://${host}:${info.port}/api/v1/shutdown`, {
             method: 'POST',
             headers: {
               Authorization: `Bearer ${info.token}`,
             },
             signal: AbortSignal.timeout(Math.min(timeoutMs, 1500)),
           });
+          shutdownOk = Boolean(shutdownResp?.ok);
         } catch {
-          // ignore shutdown probe failure
+          shutdownOk = false;
+        }
+        if (!shutdownOk) {
+          try {
+            if (info.pid && Number.isInteger(info.pid) && info.pid !== process.pid) {
+              process.kill(info.pid, 'SIGTERM');
+            }
+          } catch {
+            // ignore SIGTERM fallback failure
+          }
         }
         const stopDeadline = Date.now() + 2500;
         while (Date.now() < stopDeadline) {
@@ -1452,14 +1462,25 @@ export async function startDaemonEngineServer({ cfg = loadPluginConfig(), httpOn
       }
 
       if (req.method === 'POST' && url.pathname === '/api/v1/shutdown') {
-        sendJson(res, 200, { ok: true, shuttingDown: true });
-        setImmediate(() => {
+        let triggered = false;
+        let fallbackTimer = null;
+        const triggerShutdown = () => {
+          if (triggered) return;
+          triggered = true;
+          if (fallbackTimer) {
+            clearTimeout(fallbackTimer);
+            fallbackTimer = null;
+          }
           try {
             requestShutdown?.();
           } catch {
             // ignore
           }
-        });
+        };
+        res.once('finish', triggerShutdown);
+        fallbackTimer = setTimeout(triggerShutdown, 150);
+        fallbackTimer.unref?.();
+        sendJson(res, 200, { ok: true, shuttingDown: true });
         return;
       }
 
