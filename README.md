@@ -209,6 +209,7 @@ cp config.example.json config.json
 ```text
 agy-prime-memory/
 ├── plugin.json                  # Antigravity 原生插件清单
+├── agy-market.json              # AGY Market 伴随扩展清单（分类、标签与升级保留路径）
 ├── mcp_config.json              # MCP Server 启动配置（通过 ${PLUGIN_ROOT}/src/boot.mjs）
 ├── hooks.json                   # SessionStart / PreInvocation / Stop Hook 配置
 ├── rules/AGENTS.md              # 记忆工具使用规则

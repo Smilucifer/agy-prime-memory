@@ -11,6 +11,7 @@ import {
 import {
   MIN_NODE,
   NPM_INSTALL_ARGS,
+  RUNTIME_DEPS_MAP,
   clearRuntimeReadyMarker,
   ensureRuntimePackageJson,
   isNodeVersionSupported,
@@ -37,8 +38,8 @@ function printUsage() {
       'Usage: node ./scripts/setup.mjs [options]',
       '',
       'Options:',
-      '  --target=plugin   Install runtime dependencies in plugin root if writable (default)',
-      '  --target=data     Install runtime dependencies into PLUGIN_DATA/runtime (survives plugin upgrades)',
+      '  --target=data     Install runtime dependencies into PLUGIN_DATA/runtime (default, survives plugin upgrades)',
+      '  --target=plugin   Install runtime dependencies in plugin root if writable',
       '  --force           Reinstall even if dsh-prime-memory is already available',
       '  --dry-run         Show planned installation steps without modifying files',
       '  -h, --help        Show this help message',
@@ -49,7 +50,7 @@ function printUsage() {
 
 function parseArgs(argv) {
   const opts = {
-    target: 'plugin',
+    target: 'data',
     force: false,
     dryRun: false,
     help: false,
@@ -169,7 +170,11 @@ async function main() {
     installDir = path.join(dataDir, 'runtime');
   }
 
-  const npmArgs = NPM_INSTALL_ARGS;
+  const pluginInstallSpecs = Object.entries(RUNTIME_DEPS_MAP).map(([name, range]) => `${name}@${range}`);
+  const npmArgs =
+    effectiveTarget === 'data'
+      ? NPM_INSTALL_ARGS
+      : [...NPM_INSTALL_ARGS, '--no-save', ...pluginInstallSpecs];
 
   const expectedPkgDir = path.join(installDir, 'node_modules', 'dsh-prime-memory');
   const expectedEntry = path.join(expectedPkgDir, 'dist', 'index.js');

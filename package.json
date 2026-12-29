@@ -37,10 +37,6 @@
     "test:soul": "node --import ./src/esm-shim-register.mjs ./test/verify-soul.mjs",
     "test:external": "node ./test/verify-external-api.mjs"
   },
-  "dependencies": {
-    "@deepseek-ai/cordis": "^4.3.0",
-    "dsh-prime-memory": "^0.37.1"
-  },
   "devDependencies": {
     "@modelcontextprotocol/ext-apps": "^2.2.0",
     "esbuild": "^0.28.2"

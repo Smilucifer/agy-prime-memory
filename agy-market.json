@@ -1,0 +1,27 @@
+{
+  "schemaVersion": 1,
+  "pluginRoot": ".",
+  "categories": [
+    "writing-knowledge",
+    "productivity"
+  ],
+  "tags": [
+    "memory",
+    "long-term-memory",
+    "sqlite",
+    "fts5",
+    "embedding",
+    "mcp-app",
+    "persona",
+    "sessions"
+  ],
+  "platforms": [
+    "win32",
+    "darwin",
+    "linux"
+  ],
+  "preservePaths": [
+    "config.json",
+    "souls/**"
+  ]
+}
