@@ -1009,6 +1009,17 @@ async function main() {
   } finally {
     await stopChild(serverProc);
     try {
+      if (fs.existsSync(daemonFile)) {
+        const d = JSON.parse(fs.readFileSync(daemonFile, 'utf8'));
+        if (Number.isInteger(d?.pid) && d.pid > 0 && d.pid !== process.pid) {
+          process.kill(d.pid, 'SIGTERM');
+          await new Promise((r) => setTimeout(r, 150));
+        }
+      }
+    } catch {
+      // ignore
+    }
+    try {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     } catch {
       // ignore temp cleanup failure on Windows handle lag

@@ -245,6 +245,27 @@ async function main() {
     assert.equal(tDisabled2, null, 'Subsequent turn while disabled must return null');
     soulCfg.enabled = true;
 
+    // P0-4 regression: pause/resume omitting conversationId (global pause) preserves global card & toggles active state
+    const tReEnabled = mgr.handlePreInvocation({ conversationId: 'conv-main', invocationNum: 0, initialNumSteps: 23 });
+    assert.ok(tReEnabled?.systemMessage?.systemMessage?.includes('冷静架构师'), 'Re-enabling must restore active persona');
+    const gPaused = mgr.controlFromAgent({ action: 'pause' });
+    assert.equal(gPaused.bindings.global.paused, true, 'global pause must set bindings.global.paused=true');
+    assert.equal(gPaused.bindings.global.characterId, 'gemineko', 'global pause must preserve global characterId');
+    assert.equal(gPaused.preview.paused, true);
+    assert.equal(gPaused.preview.active, false);
+    const tGlobalPause = mgr.handlePreInvocation({ conversationId: 'conv-main', invocationNum: 0, initialNumSteps: 24 });
+    assert.ok(
+      tGlobalPause?.systemMessage?.systemMessage?.includes('<agy_soul_clear reason="paused">'),
+      'Global pause must clear active persona on next turn',
+    );
+    const gResumed = mgr.controlFromAgent({ action: 'resume', scope: 'global' });
+    assert.equal(gResumed.bindings.global.paused, undefined, 'global resume must clear bindings.global.paused');
+    assert.equal(gResumed.bindings.global.characterId, 'gemineko', 'global resume must preserve global characterId');
+    assert.equal(gResumed.preview.paused, false);
+    assert.equal(gResumed.preview.active, true);
+    const tGlobalResume = mgr.handlePreInvocation({ conversationId: 'conv-main', invocationNum: 0, initialNumSteps: 26 });
+    assert.ok(tGlobalResume?.systemMessage?.systemMessage?.includes('冷静架构师'), 'Global resume must restore persona');
+
     // controlFromAgent status omits raw prompt & switch without cardId throws
     const stAgent = mgr.controlFromAgent({ action: 'status', conversationId: 'conv-main' });
     assert.equal(stAgent.prompt, undefined, 'soul_control status must NOT dump raw prompt into context');

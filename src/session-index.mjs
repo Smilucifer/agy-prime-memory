@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { DatabaseSync } from 'node:sqlite';
+import { isExcludedWorkspacePath } from './config.mjs';
 import { extractCleanUserText } from './transcript-parser.mjs';
 
 const SCHEMA_VERSION = 1;
@@ -41,6 +42,7 @@ export function workspaceDisplayName(wsPath) {
 
 export function isWorkspaceExcluded(wsPath, excludedList) {
   if (!Array.isArray(excludedList) || excludedList.length === 0) return false;
+  if (isExcludedWorkspacePath(wsPath, excludedList)) return true;
   const norm = normalizeWorkspacePath(wsPath);
   if (!norm) return false;
   for (const rawEx of excludedList) {
@@ -619,6 +621,147 @@ export class SessionIndexManager {
       .get(sessionId);
   }
 
+  getMaxTurnIndex(sessionId) {
+    if (this._disposed || !sessionId || typeof sessionId !== 'string') return -1;
+    if (!this.db) this.init();
+    const row = this.db
+      .prepare('SELECT MAX(turn_index) AS maxIdx FROM turns WHERE session_id = ?')
+      .get(sessionId.trim());
+    return typeof row?.maxIdx === 'number' ? row.maxIdx : -1;
+  }
+
+  appendExternalTurns({ sessionId, source = 'jarvis', workspacePath = '', title = '', turns = [] } = {}) {
+    if (this._disposed || !sessionId || typeof sessionId !== 'string' || !sessionId.trim()) {
+      return { ok: false, insertedTurns: 0, totalTurns: 0 };
+    }
+    if (!this.db) this.init();
+
+    const excludedList = this.getExcludedWorkspaces();
+    if (workspacePath && isWorkspaceExcluded(workspacePath, excludedList)) {
+      return { ok: true, skipped: true, reason: 'excluded_workspace', insertedTurns: 0, totalTurns: 0 };
+    }
+
+    const sid = sessionId.trim();
+    const src = String(source || 'jarvis').trim().toLowerCase() || 'jarvis';
+    const normWs = normalizeWorkspacePath(workspacePath);
+    const wsName = workspaceDisplayName(normWs);
+    const cleanTitle = String(title || '').trim() || sid;
+    const now = Date.now();
+
+    const normalizedTurns = [];
+    if (Array.isArray(turns)) {
+      const baseTurnIndex = (this.getMaxTurnIndex(sid) ?? -1) + 1;
+      for (let i = 0; i < turns.length; i++) {
+        const t = turns[i];
+        if (!t || typeof t !== 'object') continue;
+        const content = clampTurnText(String(t.content || '').trim());
+        if (!content) continue;
+        const hasTurnIndex =
+          t.turnIndex !== undefined &&
+          t.turnIndex !== null &&
+          t.turnIndex !== '' &&
+          Number.isFinite(Number(t.turnIndex));
+        const turnIndex = Number.isInteger(t.turnIndex)
+          ? t.turnIndex
+          : hasTurnIndex
+            ? Math.floor(Number(t.turnIndex))
+            : baseTurnIndex + i;
+        const role = t.role === 'assistant' ? 'assistant' : 'user';
+        const tsRaw =
+          typeof t.timestamp === 'number' && Number.isFinite(t.timestamp)
+            ? t.timestamp
+            : typeof t.timestamp === 'string' && t.timestamp.trim()
+              ? Date.parse(t.timestamp) || now
+              : now;
+        normalizedTurns.push({
+          turnIndex,
+          role,
+          content,
+          timestamp: Math.floor(tsRaw),
+        });
+      }
+    }
+
+    const createdAt = normalizedTurns.length > 0 ? normalizedTurns[0].timestamp : now;
+    const maxTurnTs =
+      normalizedTurns.length > 0
+        ? normalizedTurns.reduce((acc, t) => Math.max(acc, t.timestamp), createdAt)
+        : now;
+
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      // NEVER use INSERT OR REPLACE on sessions because turns has ON DELETE CASCADE!
+      this.db
+        .prepare(
+          `INSERT INTO sessions
+             (session_id, source, title, workspace_path, workspace_name, file_path, file_size, file_mtime_ms, created_at, updated_at, turn_count, is_excluded)
+           VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, 0, 0)
+           ON CONFLICT(session_id) DO UPDATE SET
+             source = COALESCE(NULLIF(excluded.source, ''), sessions.source),
+             title = CASE
+               WHEN excluded.title != '' AND excluded.title != excluded.session_id THEN excluded.title
+               ELSE sessions.title
+             END,
+             workspace_path = CASE
+               WHEN excluded.workspace_path != '' THEN excluded.workspace_path
+               ELSE sessions.workspace_path
+             END,
+             workspace_name = CASE
+               WHEN excluded.workspace_path != '' THEN excluded.workspace_name
+               ELSE sessions.workspace_name
+             END,
+             file_mtime_ms = MAX(sessions.file_mtime_ms, excluded.file_mtime_ms),
+             updated_at = MAX(sessions.updated_at, excluded.updated_at),
+             is_excluded = 0`,
+        )
+        .run(
+          sid,
+          src,
+          cleanTitle,
+          normWs,
+          wsName,
+          `external://${src}/${sid}`,
+          now,
+          Math.floor(createdAt),
+          Math.floor(maxTurnTs),
+        );
+
+      let insertedTurns = 0;
+      if (normalizedTurns.length > 0) {
+        const ins = this.db.prepare(
+          `INSERT OR IGNORE INTO turns (session_id, turn_index, role, content, timestamp)
+           VALUES (?, ?, ?, ?, ?)`,
+        );
+        for (const t of normalizedTurns) {
+          const res = ins.run(sid, t.turnIndex, t.role, t.content, t.timestamp);
+          insertedTurns += Number(res?.changes || 0);
+        }
+      }
+
+      const agg = this.db
+        .prepare(
+          'SELECT COUNT(*) AS cnt, COALESCE(MAX(timestamp), 0) AS latestTs FROM turns WHERE session_id = ?',
+        )
+        .get(sid);
+      const totalTurns = Number(agg?.cnt || 0);
+      const latestTs = Number(agg?.latestTs || maxTurnTs);
+
+      this.db
+        .prepare('UPDATE sessions SET turn_count = ?, updated_at = MAX(updated_at, ?) WHERE session_id = ?')
+        .run(totalTurns, Math.floor(latestTs), sid);
+
+      this.db.exec('COMMIT');
+      return { ok: true, skipped: false, insertedTurns, totalTurns };
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
+  }
+
   _upsertSession({
     sessionId,
     source,
@@ -1066,6 +1209,7 @@ export class SessionIndexManager {
            SUM(CASE WHEN is_excluded = 0 THEN 1 ELSE 0 END) AS activeSessions,
            SUM(CASE WHEN is_excluded = 0 AND source = 'agy' THEN 1 ELSE 0 END) AS agySessions,
            SUM(CASE WHEN is_excluded = 0 AND source = 'dsh' THEN 1 ELSE 0 END) AS dshSessions,
+           SUM(CASE WHEN is_excluded = 0 AND source NOT IN ('agy', 'dsh') THEN 1 ELSE 0 END) AS externalSessions,
            SUM(CASE WHEN is_excluded = 1 THEN 1 ELSE 0 END) AS excludedSessions,
            SUM(CASE WHEN is_excluded = 0 THEN turn_count ELSE 0 END) AS totalTurns
          FROM sessions`,
@@ -1098,6 +1242,7 @@ export class SessionIndexManager {
         activeSessions: Number(counts?.activeSessions || 0),
         agySessions: Number(counts?.agySessions || 0),
         dshSessions: Number(counts?.dshSessions || 0),
+        externalSessions: Number(counts?.externalSessions || 0),
         excludedSessions: Number(counts?.excludedSessions || 0),
         totalTurns: Number(counts?.totalTurns || 0),
       },
@@ -1107,11 +1252,24 @@ export class SessionIndexManager {
   }
 
   _formatLink(session) {
+    const title = session.title || session.session_id;
     if (session.source === 'agy') {
-      const safeTitle = String(session.title || session.session_id).replace(/[\[\]]/g, '');
+      const safeTitle = String(title).replace(/[\[\]]/g, '');
       return `[${safeTitle}](conversation://${session.session_id})`;
     }
-    return `[DSH] ${session.title || session.session_id}`;
+    if (session.source === 'dsh') {
+      return `[DSH] ${title}`;
+    }
+    const rawSource = String(session.source || '').trim();
+    if (!rawSource) {
+      return `[DSH] ${title}`;
+    }
+    const label = rawSource
+      .split(/[-_/:]+/)
+      .filter(Boolean)
+      .map((part) => part.charAt(0).toUpperCase() + part.slice(1).toLowerCase())
+      .join('/');
+    return `[${label}] ${title}`;
   }
 
   async search({
@@ -1130,18 +1288,27 @@ export class SessionIndexManager {
     const cappedLimit = Math.max(1, Math.min(30, Number(limit) || 10));
     const excludedList = this.getExcludedWorkspaces();
     const terms = tokenizeQuery(query);
-    const srcFilter = source === 'agy' || source === 'dsh' ? source : 'all';
+    const rawSource = typeof source === 'string' ? source.trim().toLowerCase() : 'all';
+    const srcFilter = rawSource && rawSource !== 'all' ? rawSource : 'all';
     const roleFilter = role === 'user' || role === 'assistant' ? role : 'all';
     const wsFilter = String(workspace || '').trim().toLowerCase();
+
+    const appendSourceCond = (condsArr, paramsArr, colName) => {
+      if (srcFilter === 'all') return;
+      if (srcFilter === 'jarvis') {
+        condsArr.push(`(${colName} = ? OR ${colName} LIKE ?)`);
+        paramsArr.push('jarvis', 'jarvis-%');
+      } else {
+        condsArr.push(`${colName} = ?`);
+        paramsArr.push(srcFilter);
+      }
+    };
 
     // Empty query: list most recent sessions
     if (terms.length === 0) {
       const conds = ['is_excluded = 0'];
       const params = [];
-      if (srcFilter !== 'all') {
-        conds.push('source = ?');
-        params.push(srcFilter);
-      }
+      appendSourceCond(conds, params, 'source');
       if (wsFilter) {
         conds.push('(LOWER(workspace_name) LIKE ? ESCAPE \'\\\' OR LOWER(workspace_path) LIKE ? ESCAPE \'\\\')');
         const pat = `%${escapeLike(wsFilter)}%`;
@@ -1203,10 +1370,7 @@ export class SessionIndexManager {
     const where = ['s.is_excluded = 0'];
     const params = [];
 
-    if (srcFilter !== 'all') {
-      where.push('s.source = ?');
-      params.push(srcFilter);
-    }
+    appendSourceCond(where, params, 's.source');
     if (roleFilter !== 'all') {
       where.push('t.role = ?');
       params.push(roleFilter);
@@ -1279,10 +1443,7 @@ export class SessionIndexManager {
     // Also include title matches (so searching a session title always surfaces it)
     const titleWhere = ['is_excluded = 0'];
     const titleParams = [];
-    if (srcFilter !== 'all') {
-      titleWhere.push('source = ?');
-      titleParams.push(srcFilter);
-    }
+    appendSourceCond(titleWhere, titleParams, 'source');
     if (wsFilter) {
       titleWhere.push(
         "(LOWER(workspace_name) LIKE ? ESCAPE '\\' OR LOWER(workspace_path) LIKE ? ESCAPE '\\')",

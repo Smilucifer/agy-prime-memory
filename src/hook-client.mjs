@@ -3,6 +3,7 @@ import path from 'node:path';
 import {
   expandHome,
   formatHostForUrl,
+  isExcludedWorkspacePath,
   resolveConfigPath,
   resolveDefaultMemoryDir,
 } from './config.mjs';
@@ -79,7 +80,9 @@ function loadHookConfig() {
         memDir = path.resolve(expandHome(cfg.dshMemoryDir.trim()));
       }
       if (Array.isArray(cfg?.excludedWorkspaces)) {
-        excludedWorkspaces = cfg.excludedWorkspaces.map(normalizeWinPath).filter(Boolean);
+        excludedWorkspaces = cfg.excludedWorkspaces
+          .map((w) => (typeof w === 'string' ? w.trim() : ''))
+          .filter(Boolean);
       }
     }
   } catch {
@@ -95,23 +98,7 @@ function loadHookConfig() {
 }
 
 function isExcludedWorkspace(payload, excludedList) {
-  if (!excludedList || excludedList.length === 0) return false;
-  const candidates = [];
-  if (typeof payload?.cwd === 'string' && payload.cwd) candidates.push(payload.cwd);
-  if (Array.isArray(payload?.workspacePaths)) {
-    for (const wp of payload.workspacePaths) {
-      if (typeof wp === 'string' && wp) candidates.push(wp);
-    }
-  }
-  for (const raw of candidates) {
-    const norm = normalizeWinPath(raw);
-    if (!norm) continue;
-    for (const ex of excludedList) {
-      const prefix = ex.endsWith('/') ? ex : `${ex}/`;
-      if (norm === ex || norm.startsWith(prefix)) return true;
-    }
-  }
-  return false;
+  return isExcludedWorkspacePath(payload, excludedList);
 }
 
 async function main() {

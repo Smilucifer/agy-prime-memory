@@ -21,6 +21,119 @@ export function formatHostForUrl(host) {
   return h.includes(':') && !(h.startsWith('[') && h.endsWith(']')) ? `[${h}]` : h;
 }
 
+function resolveRealPathForMatch(raw) {
+  if (typeof raw !== 'string') return '';
+  let s = raw.trim();
+  if (!s) return '';
+  if (/^file:\/\//i.test(s)) {
+    s = s.replace(/^file:\/\//i, '');
+    try {
+      s = decodeURIComponent(s);
+    } catch {
+      // keep raw string if percent-encoding is malformed
+    }
+    if (process.platform === 'win32' && /^\/+[a-zA-Z]:/.test(s)) {
+      s = s.replace(/^\/+/, '');
+    }
+  }
+  s = expandHome(s);
+  if (!s) return '';
+
+  const resolved = path.resolve(s);
+  let real = resolved;
+  try {
+    real = fs.realpathSync.native(resolved);
+  } catch {
+    // Walk up to the deepest existing ancestor so symlinks/junctions still resolve
+    // even when the leaf path does not exist yet.
+    const tail = [];
+    let cur = resolved;
+    while (true) {
+      const parent = path.dirname(cur);
+      if (parent === cur) break;
+      tail.push(path.basename(cur));
+      cur = parent;
+      try {
+        const ancestorReal = fs.realpathSync.native(cur);
+        real = path.join(ancestorReal, ...tail.reverse());
+        break;
+      } catch {
+        // continue walking up
+      }
+    }
+  }
+
+  if (process.platform === 'win32') {
+    if (real.startsWith('\\\\?\\UNC\\')) {
+      real = `\\\\${real.slice(8)}`;
+    } else if (real.startsWith('\\\\?\\')) {
+      real = real.slice(4);
+    }
+  }
+
+  const root = path.parse(real).root;
+  if (real !== root) {
+    while (real.length > root.length && (real.endsWith(path.sep) || real.endsWith('/'))) {
+      real = real.slice(0, -1);
+    }
+  }
+  return process.platform === 'win32' ? real.toLowerCase() : real;
+}
+
+function extractWorkspaceCandidates(input, out = []) {
+  if (!input) return out;
+  if (typeof input === 'string') {
+    if (input.trim()) out.push(input);
+    return out;
+  }
+  if (Array.isArray(input)) {
+    for (const item of input) {
+      extractWorkspaceCandidates(item, out);
+    }
+    return out;
+  }
+  if (typeof input === 'object') {
+    const keys = [
+      'workspacePath',
+      'cwd',
+      'projectPath',
+      'workspaceRoots',
+      'workspacePaths',
+      'transcriptPath',
+    ];
+    for (const key of keys) {
+      if (input[key] !== undefined && input[key] !== null) {
+        extractWorkspaceCandidates(input[key], out);
+      }
+    }
+  }
+  return out;
+}
+
+export function isExcludedWorkspacePath(candidatePath, excludedWorkspaces) {
+  if (!Array.isArray(excludedWorkspaces) || excludedWorkspaces.length === 0) return false;
+  const candidates = extractWorkspaceCandidates(candidatePath);
+  if (candidates.length === 0) return false;
+
+  const normalizedExcluded = [];
+  for (const rawExcl of excludedWorkspaces) {
+    const normExcl = resolveRealPathForMatch(rawExcl);
+    if (normExcl) normalizedExcluded.push(normExcl);
+  }
+  if (normalizedExcluded.length === 0) return false;
+
+  for (const rawCand of candidates) {
+    const normCand = resolveRealPathForMatch(rawCand);
+    if (!normCand) continue;
+    for (const excl of normalizedExcluded) {
+      if (normCand === excl) return true;
+      const prefix = excl.endsWith(path.sep) ? excl : `${excl}${path.sep}`;
+      if (normCand.startsWith(prefix)) return true;
+    }
+  }
+  return false;
+}
+
 function isSamePath(a, b) {
   const normA = path.resolve(a);
   const normB = path.resolve(b);
@@ -267,6 +380,7 @@ export function loadPluginConfig() {
   merged._dataDir = dataDir;
   merged._configPath = cfgPath;
   merged._daemonFile = path.join(merged.dshMemoryDir, 'agy-prime-memory-daemon.json');
+  merged._lockFile = path.join(merged.dshMemoryDir, 'agy-prime-memory-daemon.lock');
   merged._cursorFile = path.join(merged.dshMemoryDir, 'agy-transcript-cursors.json');
 
   const rawLogFile = typeof merged.daemon?.logFile === 'string' ? merged.daemon.logFile.trim() : '';

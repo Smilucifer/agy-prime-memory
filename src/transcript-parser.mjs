@@ -26,7 +26,8 @@ function stripSoulTags(text) {
     .replace(/<context_time>[\s\S]*?<\/context_time>/g, '');
 }
 
-function stripInjectedBlocks(text) {
+export function stripInjectedBlocks(text) {
+  if (typeof text !== 'string') return '';
   return stripSoulTags(
     text
       .replace(
@@ -39,11 +40,13 @@ function stripInjectedBlocks(text) {
       .replace(/<relevant-memories>[\s\S]*?<\/relevant-memories>/g, '')
       .replace(/<user-persona>[\s\S]*?<\/user-persona>/g, '')
       .replace(/<scene-navigation>[\s\S]*?<\/scene-navigation>/g, '')
-      .replace(/<memory-tools-guide>[\s\S]*?<\/memory-tools-guide>/g, ''),
+      .replace(/<memory-tools-guide>[\s\S]*?<\/memory-tools-guide>/g, '')
+      .replace(/<ai-hub-rules\b[^>]*>[\s\S]*?<\/ai-hub-rules>/gi, '')
+      .replace(/<ai-hub-workspace-rules\b[^>]*>[\s\S]*?<\/ai-hub-workspace-rules>/gi, ''),
   );
 }
 
-function scrubAssistantSoulFraming(raw, opts) {
+export function scrubAssistantSoulFraming(raw, opts) {
   if (typeof raw !== 'string') return '';
   let out = stripSoulTags(raw).trim();
   if (!out || !opts?.soulActive) return out;

@@ -544,17 +544,22 @@ export class SoulManager {
     if (action === 'inherit') {
       return this.setBinding({ scope, workspacePath, conversationId, characterId: INHERIT_SENTINEL });
     }
+    const trimmedConvId = String(conversationId || '').trim();
     if (action === 'pause') {
-      if (!conversationId) throw new Error('暂停人设需要提供 conversationId');
-      return this.setBinding({ scope: 'conversation', conversationId, paused: true });
+      if (!trimmedConvId) {
+        return this.setBinding({ scope: 'global', workspacePath, paused: true });
+      }
+      return this.setBinding({ scope: 'conversation', conversationId: trimmedConvId, workspacePath, paused: true });
     }
     if (action === 'resume') {
-      if (!conversationId) throw new Error('恢复人设需要提供 conversationId');
-      return this.setBinding({ scope: 'conversation', conversationId, paused: false });
+      if (!trimmedConvId) {
+        return this.setBinding({ scope: 'global', workspacePath, paused: false });
+      }
+      return this.setBinding({ scope: 'conversation', conversationId: trimmedConvId, workspacePath, paused: false });
     }
     if (action === 'reanchor') {
-      if (!conversationId) throw new Error('重锚人设需要提供 conversationId');
-      return this.setBinding({ scope: 'conversation', conversationId, reanchor: true });
+      if (!trimmedConvId) throw new Error('重锚人设需要提供 conversationId');
+      return this.setBinding({ scope: 'conversation', conversationId: trimmedConvId, workspacePath, reanchor: true });
     }
     throw new Error(`未知 action: ${action}`);
   }

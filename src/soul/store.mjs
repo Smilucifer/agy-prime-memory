@@ -543,6 +543,7 @@ export class SoulStore {
       schemaVersion: 1,
       global: {
         characterId: typeof raw.global?.characterId === 'string' ? raw.global.characterId : null,
+        ...(raw.global?.paused === true ? { paused: true } : {}),
       },
       workspaces: raw.workspaces && typeof raw.workspaces === 'object' ? { ...raw.workspaces } : {},
       conversations: raw.conversations && typeof raw.conversations === 'object' ? { ...raw.conversations } : {},
@@ -613,9 +614,22 @@ export class SoulStore {
       };
 
       if (scope === 'global') {
-        if (characterId === undefined) throw new Error('全局绑定需要提供 characterId');
-        const v = resolveVal(characterId);
-        bindings.global = { characterId: v === INHERIT_SENTINEL ? null : v };
+        if (characterId === undefined && typeof paused !== 'boolean') {
+          throw new Error('全局绑定需要提供 characterId');
+        }
+        const nextGlobal = {
+          characterId: bindings.global?.characterId ?? null,
+          ...(bindings.global?.paused === true ? { paused: true } : {}),
+        };
+        if (characterId !== undefined) {
+          const v = resolveVal(characterId);
+          nextGlobal.characterId = v === INHERIT_SENTINEL ? null : v;
+        }
+        if (typeof paused === 'boolean') {
+          if (paused) nextGlobal.paused = true;
+          else delete nextGlobal.paused;
+        }
+        bindings.global = nextGlobal;
       } else if (scope === 'workspace') {
         if (characterId === undefined) throw new Error('工作区绑定需要提供 characterId');
         const normWs = normalizeWorkspacePath(workspacePath);
@@ -803,7 +817,8 @@ export class SoulStore {
       }
     }
 
-    const paused = Boolean(convScope?.paused === true);
+    const globalPaused = Boolean(globalScope?.paused === true);
+    const paused = typeof convScope?.paused === 'boolean' ? convScope.paused : globalPaused;
     const active = !transientError && !paused && Boolean(character);
     const pairNote = character ? this.getPairNote(character.id) : '';
     const reanchorToken = Number.isInteger(convScope?.reanchorToken) ? convScope.reanchorToken : 0;

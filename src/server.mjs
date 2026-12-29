@@ -1,10 +1,11 @@
+import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import readline from 'node:readline';
-import { fileURLToPath } from 'node:url';
-import { loadPluginConfig } from './config.mjs';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { isExcludedWorkspacePath, loadPluginConfig } from './config.mjs';
 import { PrimeMemoryEngine, atomicWriteTextSync } from './engine.mjs';
 import { invokeAgyCliCompletion } from './agy-llm-proxy.mjs';
 import { redactLogText } from './log-tail.mjs';
@@ -853,179 +854,233 @@ async function runBypassMcpStub() {
   rl.on('close', () => process.exit(0));
 }
 
-async function main() {
-  if (process.env.PRIME_MEMORY_BYPASS === '1') {
-    return runBypassMcpStub();
+export function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+export function readDaemonDescriptor(daemonFile) {
+  try {
+    if (!daemonFile || !fs.existsSync(daemonFile)) return null;
+    const raw = fs.readFileSync(daemonFile, 'utf8').replace(/^\uFEFF/, '');
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export async function probeHealthyDaemon(daemonFile, timeoutMs = 1500) {
+  const info = readDaemonDescriptor(daemonFile);
+  if (!info || !info.port || !info.token) return null;
+  if (info.ready === false) return null;
+  if (Number.isInteger(info.pid) && !isPidAlive(info.pid)) return null;
+  const host = formatHostForUrl(info.host || '127.0.0.1');
+  try {
+    const resp = await fetch(`http://${host}:${info.port}/health`, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${info.token}`,
+      },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!resp.ok) return null;
+    const health = await resp.json();
+    if (health?.ok === true && health?.ready === true) {
+      return { ...info, health };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export async function waitForHealthyDaemon(daemonFile, timeoutMs = 15_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const remaining = Math.max(200, Math.min(1500, deadline - Date.now()));
+    const healthy = await probeHealthyDaemon(daemonFile, remaining);
+    if (healthy) return healthy;
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  return null;
+}
+
+const WORKSPACE_GUARDED_TOOLS = new Set([
+  'memory_add',
+  'memory_delete',
+  'memory_distill_now',
+  'memory_search',
+  'memory_read_scene',
+  'memory_list_scenes',
+  'session_search',
+  'session_read',
+  'app_add_record',
+  'app_retire_records',
+  'app_restore_records',
+  'app_distill_now',
+]);
+
+export async function dispatchToolCall(engine, name, rawArgs = {}, opts = {}) {
+  const args = rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs) ? rawArgs : {};
+  const ok = (result, textSummary) => ({
+    ok: true,
+    result,
+    ...(textSummary !== undefined ? { textSummary } : {}),
+    isError: false,
+  });
+
+  if (
+    WORKSPACE_GUARDED_TOOLS.has(name) &&
+    isExcludedWorkspacePath([args, args?.workspace_path], engine.pluginConfig.excludedWorkspaces)
+  ) {
+    return ok({ skipped: true, reason: 'excluded_workspace', results: [] });
   }
 
-  const cfg = loadPluginConfig();
-  const token = crypto.randomBytes(24).toString('hex');
-  const localProxyToken = crypto.randomBytes(24).toString('hex');
-  const engine = new PrimeMemoryEngine(cfg);
-  const listenHost = normalizeListenHost(cfg.daemon?.host, engine.logger);
+  try {
+    // ── Model-visible tools (11) ─────────────────────────────────────────
+    if (name === 'memory_open_dashboard') {
+      const snapshot = await engine.getOverviewSnapshot();
+      const initialTab = args.tab || 'overview';
+      const c = snapshot.status.counts;
+      const vectorStatus = snapshot.status.vectorsReady
+        ? 'ready'
+        : snapshot.status.embedding?.source === 'off'
+          ? 'off (FTS5)'
+          : snapshot.status.embedding?.needsSetup
+            ? 'FTS5 (unconfigured)'
+            : 'warming';
+      return ok(
+        { ...snapshot, initialTab },
+        `Prime Memory Workbench opened (active L1: ${c.l1Active}/${c.l1Total}, retired: ${c.l1Retired}, scenes: ${c.workScenes} work / ${c.chatScenes} chat, vectors: ${vectorStatus}).`,
+      );
+    }
+    if (name === 'memory_search') return ok(await engine.searchL1(args));
+    if (name === 'memory_read_scene') return ok(await engine.readScene(args));
+    if (name === 'memory_list_scenes') return ok(await engine.listScenes());
+    if (name === 'memory_add') return ok(await engine.addMemory(args));
+    if (name === 'memory_delete') return ok(await engine.deleteMemory(args));
+    if (name === 'memory_status') return ok(engine.getStatus());
+    if (name === 'memory_distill_now') return ok(await engine.triggerDistill(args));
+    if (name === 'session_search') return ok(await engine.searchSessions(args));
+    if (name === 'session_read') return ok(engine.readSession(args));
+    if (name === 'soul_control') return ok(engine.soul.controlFromAgent(args));
 
-  let boundPort = 0;
-  const httpServer = http.createServer(async (req, res) => {
-    try {
-      const addrInfo = httpServer.address();
-      const activePort = boundPort || (typeof addrInfo === 'object' && addrInfo ? addrInfo.port : 0);
-      if (!isAllowedLocalHost(req.headers.host, activePort, listenHost)) {
-        return sendJson(res, 403, { error: 'forbidden_host' });
-      }
-
-      let url;
+    // ── App-only tools (39) ──────────────────────────────────────────────
+    if (name === 'app_overview') return ok(await engine.getOverviewSnapshot());
+    if (name === 'app_list_records') return ok(await engine.listRecords(args));
+    if (name === 'app_get_record') return ok(engine.getRecordById(args));
+    if (name === 'app_graph_overview') return ok(engine.getGraphOverview(args));
+    if (name === 'app_graph_expand') return ok(engine.expandGraphNode(args));
+    if (name === 'app_add_record') return ok(await engine.addMemory(args));
+    if (name === 'app_retire_records') return ok(await engine.deleteMemory(args));
+    if (name === 'app_restore_records') return ok(await engine.restoreMemories(args));
+    if (name === 'app_list_scenes') return ok(await engine.listScenes());
+    if (name === 'app_read_scene') {
+      const content = await engine.readScene(args);
+      return ok({ name: args.name, content }, content);
+    }
+    if (name === 'app_recall_log') return ok(engine.getRecallLog(args));
+    if (name === 'app_get_config') return ok(engine.getSanitizedConfig());
+    if (name === 'app_save_config') {
+      const saved = engine.updateConfig(args.patch || args);
       try {
-        url = new URL(req.url || '/', 'http://127.0.0.1');
-      } catch (err) {
-        if (err instanceof TypeError) {
-          throw createHttpError(400, 'bad_request', 'Malformed request URL');
-        }
-        throw err;
+        opts.onConfigSaved?.(saved);
+      } catch {
+        // non-fatal
       }
-
-      const auth = req.headers.authorization || '';
-      if (url.pathname === '/v1/chat/completions') {
-        if (!verifyBearerToken(auth, localProxyToken)) {
-          return sendJson(res, 401, { error: 'unauthorized' });
-        }
-        if (req.method !== 'POST') {
-          return sendJson(res, 404, { error: 'not_found' });
-        }
-        const body = await readJsonBody(req, 4 * 1024 * 1024);
-        const completion = await runSerializedAgy(() =>
-          invokeAgyCliCompletion(body, engine.pluginConfig.distill.agyCli, engine.logger),
-        );
-        return sendJson(res, 200, completion);
-      }
-
-      if (!verifyBearerToken(auth, token)) {
-        return sendJson(res, 401, { error: 'unauthorized' });
-      }
-
-      if (req.method === 'GET' && url.pathname === '/health') {
-        return sendJson(res, 200, { ok: true, ready: engine.ready, pid: process.pid });
-      }
-
-      if (req.method === 'POST' && url.pathname === '/api/v1/memory/upsert') {
-        const body = await readJsonBody(req, EXTERNAL_API_MAX_BYTES);
-        const result = await engine.upsertExternalMemory(body);
-        return sendJson(res, 200, result);
-      }
-
-      if (req.method === 'POST' && url.pathname === '/api/v1/memory/retire') {
-        const body = await readJsonBody(req, EXTERNAL_API_MAX_BYTES);
-        const result = await engine.retireExternalMemory(body);
-        return sendJson(res, 200, result);
-      }
-
-      if (req.method === 'POST' && url.pathname === '/hook/session-start') {
-        const body = await readJsonBody(req);
-        const result = await engine.handleSessionStart(body);
-        return sendJson(res, 200, result);
-      }
-
-      if (req.method === 'POST' && url.pathname === '/hook/pre-invocation') {
-        const body = await readJsonBody(req);
-        const result = await engine.handlePreInvocation(body);
-        return sendJson(res, 200, result);
-      }
-
-      if (req.method === 'POST' && url.pathname === '/hook/stop') {
-        const body = await readJsonBody(req);
-        sendJson(res, 200, {});
-        setImmediate(() => {
-          engine
-            .ingestTranscript({
-              conversationId: body?.conversationId,
-              transcriptPath: body?.transcriptPath,
-              force: false,
-            })
-            .catch((err) => engine.logger.warn(`[agy-prime-memory] async ingest failed: ${err.message}`));
-        });
-        return;
-      }
-
-      return sendJson(res, 404, { error: 'not_found' });
-    } catch (err) {
-      const status = Number.isInteger(err?.statusCode) ? err.statusCode : 500;
-      const safeMessage = redactLogText(err?.message || 'Internal error');
-      if (status >= 500) {
-        engine.logger.error(`[agy-prime-memory] HTTP error: ${safeMessage}`);
-      }
-      if (!res.headersSent && !res.writableEnded && !res.destroyed) {
-        const headers = status === 413 || status === 408 ? { Connection: 'close' } : {};
-        sendJson(
-          res,
-          status,
-          {
-            ok: false,
-            error:
-              err?.code ||
-              (status === 413
-                ? 'payload_too_large'
-                : status === 408
-                  ? 'request_timeout'
-                  : status === 400
-                    ? 'bad_request'
-                    : 'internal_error'),
-            message: safeMessage,
-          },
-          headers,
-        );
-      }
+      return ok({ saved: true, config: saved });
     }
-  });
-
-  await new Promise((resolve, reject) => {
-    httpServer.once('error', reject);
-    httpServer.listen(cfg.daemon.port || 0, listenHost, resolve);
-  });
-
-  const addr = httpServer.address();
-  const port = typeof addr === 'object' && addr ? addr.port : 0;
-  boundPort = port;
-  const localProxyBaseUrl = `http://${formatHostForUrl(listenHost)}:${port}/v1`;
-
-  const writeDaemonState = () => {
-    atomicWriteTextSync(
-      cfg._daemonFile,
-      `${JSON.stringify({ pid: process.pid, host: listenHost, port, token, startedAt: Date.now() }, null, 2)}\n`,
-      { mode: 0o600 },
-    );
-  };
-
-  const cleanupDaemonState = () => {
-    try {
-      if (fs.existsSync(cfg._daemonFile)) {
-        const cur = JSON.parse(fs.readFileSync(cfg._daemonFile, 'utf8'));
-        if (cur.pid === process.pid) fs.unlinkSync(cfg._daemonFile);
+    if (name === 'app_tail_log') return ok(engine.readTailLog(args));
+    if (name === 'app_distill_now') return ok(await engine.triggerDistill(args));
+    if (name === 'app_ruminate_start') return ok(await engine.startRuminate());
+    if (name === 'app_ruminate_cancel') return ok(engine.cancelRuminate());
+    if (name === 'app_ruminate_status') return ok(engine.getRuminateStatus());
+    if (name === 'app_soul_state') return ok(engine.soul.getDashboardState(args));
+    if (name === 'app_soul_get_card') return ok(engine.soul.getCardDetail(args.id));
+    if (name === 'app_soul_save_card') {
+      if (typeof args.name !== 'string' || !args.name.trim()) {
+        throw new Error('角色名称不能为空');
       }
-    } catch {
-      // ignore
+      return ok(
+        engine.soul.store.saveCard(args, { backup: true, allowOverwrite: args.isNew !== true }),
+      );
     }
-  };
+    if (name === 'app_soul_delete_card') return ok(engine.soul.deleteCard(args.id));
+    if (name === 'app_soul_set_binding') return ok(engine.soul.setBinding(args));
+    if (name === 'app_soul_preview') return ok(engine.soul.previewPrompt(args));
+    if (name === 'app_soul_market_catalog') return ok(await engine.soul.getMarketCatalog(args));
+    if (name === 'app_soul_market_detail') return ok(await engine.soul.getMarketDetail(args));
+    if (name === 'app_soul_market_adopt') return ok(await engine.soul.adoptMarketCard(args));
+    if (name === 'app_session_status') return ok(engine.getSessionIndexStatus());
+    if (name === 'app_session_search') return ok(await engine.searchSessions(args));
+    if (name === 'app_session_read') return ok(engine.readSession(args));
+    if (name === 'app_session_reindex') return ok(await engine.reindexSessions(args));
+    if (name === 'app_embedding_state') return ok(await engine.getEmbeddingState());
+    if (name === 'app_embedding_download') return ok(engine.startEmbeddingDownload(args));
+    if (name === 'app_embedding_cancel_download') return ok(engine.cancelEmbeddingDownload());
+    if (name === 'app_embedding_delete_model') return ok(await engine.deleteEmbeddingModel(args));
+    if (name === 'app_embedding_switch') return ok(engine.switchEmbeddingSource(args));
+    if (name === 'app_embedding_reindex') return ok(engine.startEmbeddingReindex());
+    if (name === 'app_embedding_cancel_reindex') return ok(engine.cancelEmbeddingReindex());
+    if (name === 'app_embedding_cancel_runtime') return ok(engine.cancelEmbeddingRuntimeInstall());
 
-  await engine.init({ localProxyBaseUrl, localProxyToken });
-  writeDaemonState();
+    return {
+      ok: false,
+      error: `Unknown tool: ${name}`,
+      isError: true,
+      unknown: true,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: redactLogText(err?.message || String(err)),
+      isError: true,
+    };
+  }
+}
 
-  const writeMcp = (msg) => {
-    process.stdout.write(`${JSON.stringify(msg)}\n`);
-  };
-
-  const okToolResult = (id, data, textSummary) => {
+function formatToolResultAsMcp(id, dispatchResult) {
+  if (dispatchResult?.ok && !dispatchResult?.isError) {
+    const data = dispatchResult.result;
     const isObj = data && typeof data === 'object' && !Array.isArray(data);
-    const text = textSummary || (typeof data === 'string' ? data : JSON.stringify(data, null, 2));
-    writeMcp({
+    const text =
+      dispatchResult.textSummary ||
+      (typeof data === 'string' ? data : JSON.stringify(data, null, 2));
+    return {
       jsonrpc: '2.0',
       id,
       result: {
         content: [{ type: 'text', text }],
         ...(isObj ? { structuredContent: data } : {}),
       },
-    });
+    };
+  }
+  const rawErr = String(dispatchResult?.error || 'Tool execution failed');
+  const errText =
+    dispatchResult?.unknown || rawErr.startsWith('Unknown tool:') ? rawErr : `Error: ${rawErr}`;
+  return {
+    jsonrpc: '2.0',
+    id,
+    result: {
+      content: [{ type: 'text', text: errText }],
+      isError: true,
+    },
+  };
+}
+
+function createMcpRequestHandler({ invokeTool }) {
+  const writeMcp = (msg) => {
+    process.stdout.write(`${JSON.stringify(msg)}\n`);
   };
 
-  async function handleMcpRequest(msg) {
+  return async function handleMcpRequest(msg) {
     const { id, method, params } = msg;
     const isNotification = id === undefined || id === null;
 
@@ -1096,100 +1151,8 @@ async function main() {
       if (method === 'tools/call') {
         const name = params?.name;
         const args = params?.arguments || {};
-
-        if (name === 'memory_open_dashboard') {
-          const snapshot = await engine.getOverviewSnapshot();
-          const initialTab = args.tab || 'overview';
-          const c = snapshot.status.counts;
-          const vectorStatus = snapshot.status.vectorsReady
-            ? 'ready'
-            : snapshot.status.embedding?.source === 'off'
-              ? 'off (FTS5)'
-              : snapshot.status.embedding?.needsSetup
-                ? 'FTS5 (unconfigured)'
-                : 'warming';
-          return okToolResult(
-            id,
-            { ...snapshot, initialTab },
-            `Prime Memory Workbench opened (active L1: ${c.l1Active}/${c.l1Total}, retired: ${c.l1Retired}, scenes: ${c.workScenes} work / ${c.chatScenes} chat, vectors: ${vectorStatus}).`,
-          );
-        }
-
-        // Model tools
-        if (name === 'memory_search') return okToolResult(id, await engine.searchL1(args));
-        if (name === 'memory_read_scene') return okToolResult(id, await engine.readScene(args));
-        if (name === 'memory_list_scenes') return okToolResult(id, await engine.listScenes());
-        if (name === 'memory_add') return okToolResult(id, await engine.addMemory(args));
-        if (name === 'memory_delete') return okToolResult(id, await engine.deleteMemory(args));
-        if (name === 'memory_status') return okToolResult(id, engine.getStatus());
-        if (name === 'memory_distill_now') return okToolResult(id, await engine.triggerDistill(args));
-        if (name === 'session_search') return okToolResult(id, await engine.searchSessions(args));
-        if (name === 'session_read') return okToolResult(id, engine.readSession(args));
-        if (name === 'soul_control') return okToolResult(id, engine.soul.controlFromAgent(args));
-
-        // App-only tools
-        if (name === 'app_overview') return okToolResult(id, await engine.getOverviewSnapshot());
-        if (name === 'app_list_records') return okToolResult(id, await engine.listRecords(args));
-        if (name === 'app_get_record') return okToolResult(id, engine.getRecordById(args));
-        if (name === 'app_graph_overview') return okToolResult(id, engine.getGraphOverview(args));
-        if (name === 'app_graph_expand') return okToolResult(id, engine.expandGraphNode(args));
-        if (name === 'app_add_record') return okToolResult(id, await engine.addMemory(args));
-        if (name === 'app_retire_records') return okToolResult(id, await engine.deleteMemory(args));
-        if (name === 'app_restore_records') return okToolResult(id, await engine.restoreMemories(args));
-        if (name === 'app_list_scenes') return okToolResult(id, await engine.listScenes());
-        if (name === 'app_read_scene') {
-          const content = await engine.readScene(args);
-          return okToolResult(id, { name: args.name, content }, content);
-        }
-        if (name === 'app_recall_log') return okToolResult(id, engine.getRecallLog(args));
-        if (name === 'app_get_config') return okToolResult(id, engine.getSanitizedConfig());
-        if (name === 'app_save_config') {
-          const saved = engine.updateConfig(args.patch || args);
-          return okToolResult(id, { saved: true, config: saved });
-        }
-        if (name === 'app_tail_log') return okToolResult(id, engine.readTailLog(args));
-        if (name === 'app_distill_now') return okToolResult(id, await engine.triggerDistill(args));
-        if (name === 'app_ruminate_start') return okToolResult(id, await engine.startRuminate());
-        if (name === 'app_ruminate_cancel') return okToolResult(id, engine.cancelRuminate());
-        if (name === 'app_ruminate_status') return okToolResult(id, engine.getRuminateStatus());
-        if (name === 'app_soul_state') return okToolResult(id, engine.soul.getDashboardState(args));
-        if (name === 'app_soul_get_card') return okToolResult(id, engine.soul.getCardDetail(args.id));
-        if (name === 'app_soul_save_card') {
-          if (typeof args.name !== 'string' || !args.name.trim()) {
-            throw new Error('角色名称不能为空');
-          }
-          return okToolResult(
-            id,
-            engine.soul.store.saveCard(args, { backup: true, allowOverwrite: args.isNew !== true }),
-          );
-        }
-        if (name === 'app_soul_delete_card') return okToolResult(id, engine.soul.deleteCard(args.id));
-        if (name === 'app_soul_set_binding') return okToolResult(id, engine.soul.setBinding(args));
-        if (name === 'app_soul_preview') return okToolResult(id, engine.soul.previewPrompt(args));
-        if (name === 'app_soul_market_catalog') return okToolResult(id, await engine.soul.getMarketCatalog(args));
-        if (name === 'app_soul_market_detail') return okToolResult(id, await engine.soul.getMarketDetail(args));
-        if (name === 'app_soul_market_adopt') return okToolResult(id, await engine.soul.adoptMarketCard(args));
-        if (name === 'app_session_status') return okToolResult(id, engine.getSessionIndexStatus());
-        if (name === 'app_session_search') return okToolResult(id, await engine.searchSessions(args));
-        if (name === 'app_session_read') return okToolResult(id, engine.readSession(args));
-        if (name === 'app_session_reindex') return okToolResult(id, await engine.reindexSessions(args));
-        if (name === 'app_embedding_state') return okToolResult(id, await engine.getEmbeddingState());
-        if (name === 'app_embedding_download') return okToolResult(id, engine.startEmbeddingDownload(args));
-        if (name === 'app_embedding_cancel_download') return okToolResult(id, engine.cancelEmbeddingDownload());
-        if (name === 'app_embedding_delete_model') return okToolResult(id, await engine.deleteEmbeddingModel(args));
-        if (name === 'app_embedding_switch') return okToolResult(id, engine.switchEmbeddingSource(args));
-        if (name === 'app_embedding_reindex') return okToolResult(id, engine.startEmbeddingReindex());
-        if (name === 'app_embedding_cancel_reindex') return okToolResult(id, engine.cancelEmbeddingReindex());
-        if (name === 'app_embedding_cancel_runtime') return okToolResult(id, engine.cancelEmbeddingRuntimeInstall());
-
-        return writeMcp({
-          jsonrpc: '2.0',
-          id,
-          result: {
-            content: [{ type: 'text', text: `Unknown tool: ${name}` }],
-            isError: true,
-          },
-        });
+        const dispatched = await invokeTool(name, args);
+        return writeMcp(formatToolResultAsMcp(id, dispatched));
       }
 
       if (!isNotification) {
@@ -1220,11 +1183,422 @@ async function main() {
         }
       }
     }
+  };
+}
+
+async function ensureDaemonRunning(cfg, timeoutMs = 20_000) {
+  const existing = await probeHealthyDaemon(cfg._daemonFile, 1200);
+  if (existing) return existing;
+
+  const daemonScript = path.resolve(__dirname, 'daemon.mjs');
+  const child = spawn(process.execPath, [daemonScript], {
+    detached: true,
+    stdio: 'ignore',
+    windowsHide: true,
+    env: { ...process.env },
+  });
+  child.unref();
+
+  const ready = await waitForHealthyDaemon(cfg._daemonFile, timeoutMs);
+  if (!ready) {
+    throw new Error(
+      `Timed out waiting for Prime Memory daemon to become ready (${cfg._daemonFile})`,
+    );
+  }
+  return ready;
+}
+
+async function runStdioProxyMode(cfg, { initialDaemon = null } = {}) {
+  let cachedDaemon = initialDaemon;
+  let ensurePromise = initialDaemon ? null : ensureDaemonRunning(cfg).then((d) => {
+    cachedDaemon = d;
+    ensurePromise = null;
+    return d;
+  });
+  // Attach no-op catch so an early stdin EOF before daemon ready doesn't emit unhandledRejection
+  ensurePromise?.catch(() => {});
+
+  const getDaemon = async (forceRefresh = false) => {
+    if (!forceRefresh && cachedDaemon) return cachedDaemon;
+    if (!ensurePromise) {
+      ensurePromise = ensureDaemonRunning(cfg)
+        .then((d) => {
+          cachedDaemon = d;
+          ensurePromise = null;
+          return d;
+        })
+        .catch((err) => {
+          ensurePromise = null;
+          throw err;
+        });
+    }
+    return ensurePromise;
+  };
+
+  const callDaemonToolOnce = async (daemon, name, args) => {
+    const host = formatHostForUrl(daemon.host || '127.0.0.1');
+    const resp = await fetch(`http://${host}:${daemon.port}/api/v1/tool`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${daemon.token}`,
+      },
+      body: JSON.stringify({ name, args }),
+    });
+    if (resp.status === 401) {
+      const err = new Error('unauthorized');
+      err.retryable = true;
+      throw err;
+    }
+    let data = null;
+    try {
+      data = await resp.json();
+    } catch {
+      throw new Error(`Invalid JSON response from daemon (HTTP ${resp.status})`);
+    }
+    if (!resp.ok && !data?.isError) {
+      throw new Error(data?.message || data?.error || `HTTP ${resp.status}`);
+    }
+    return data;
+  };
+
+  const invokeTool = async (name, args) => {
+    let daemon = await getDaemon(false);
+    try {
+      return await callDaemonToolOnce(daemon, name, args);
+    } catch (err) {
+      const isNetworkOrAuth =
+        err?.retryable ||
+        err?.name === 'TypeError' ||
+        /fetch failed|ECONNREFUSED|ECONNRESET|socket/i.test(String(err?.message || ''));
+      if (!isNetworkOrAuth) {
+        return { ok: false, error: redactLogText(err?.message || String(err)), isError: true };
+      }
+      cachedDaemon = null;
+      daemon = await getDaemon(true);
+      return await callDaemonToolOnce(daemon, name, args);
+    }
+  };
+
+  const handleMcpRequest = createMcpRequestHandler({ invokeTool });
+
+  // CRITICAL: Proxy mode NEVER touches or deletes agy-prime-memory-daemon.json or .lock!
+  let pendingRpc = 0;
+  let stdinClosed = false;
+  let exiting = false;
+
+  const exitProxyCleanly = () => {
+    if (exiting) return;
+    exiting = true;
+    process.exit(0);
+  };
+
+  process.on('SIGINT', exitProxyCleanly);
+  process.on('SIGTERM', exitProxyCleanly);
+
+  const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+  rl.on('line', (line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    let parsed;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      return;
+    }
+    pendingRpc++;
+    Promise.resolve(handleMcpRequest(parsed))
+      .catch(() => {})
+      .finally(() => {
+        pendingRpc = Math.max(0, pendingRpc - 1);
+        if (stdinClosed && pendingRpc === 0) {
+          exitProxyCleanly();
+        }
+      });
+  });
+
+  rl.on('close', () => {
+    stdinClosed = true;
+    if (pendingRpc === 0) {
+      exitProxyCleanly();
+    } else {
+      setTimeout(exitProxyCleanly, 5000).unref();
+    }
+  });
+}
+
+export async function startDaemonEngineServer({ cfg = loadPluginConfig(), httpOnly = false, onCleanup = null } = {}) {
+  const token = crypto.randomBytes(24).toString('hex');
+  const localProxyToken = crypto.randomBytes(24).toString('hex');
+  const engine = new PrimeMemoryEngine(cfg);
+  const listenHost = normalizeListenHost(cfg.daemon?.host, engine.logger);
+  const startedAt = Date.now();
+
+  let boundPort = 0;
+  let writeDaemonState = () => {};
+
+  const httpServer = http.createServer(async (req, res) => {
+    try {
+      const addrInfo = httpServer.address();
+      const activePort = boundPort || (typeof addrInfo === 'object' && addrInfo ? addrInfo.port : 0);
+      if (!isAllowedLocalHost(req.headers.host, activePort, listenHost)) {
+        return sendJson(res, 403, { error: 'forbidden_host' });
+      }
+
+      let url;
+      try {
+        url = new URL(req.url || '/', 'http://127.0.0.1');
+      } catch (err) {
+        if (err instanceof TypeError) {
+          throw createHttpError(400, 'bad_request', 'Malformed request URL');
+        }
+        throw err;
+      }
+
+      const auth = req.headers.authorization || '';
+      if (url.pathname === '/v1/chat/completions') {
+        if (!verifyBearerToken(auth, localProxyToken)) {
+          return sendJson(res, 401, { error: 'unauthorized' });
+        }
+        if (req.method !== 'POST') {
+          return sendJson(res, 404, { error: 'not_found' });
+        }
+        const body = await readJsonBody(req, 4 * 1024 * 1024);
+        const completion = await runSerializedAgy(() =>
+          invokeAgyCliCompletion(body, engine.pluginConfig.distill.agyCli, engine.logger),
+        );
+        return sendJson(res, 200, completion);
+      }
+
+      if (!verifyBearerToken(auth, token)) {
+        return sendJson(res, 401, { error: 'unauthorized' });
+      }
+
+      if (req.method === 'GET' && (url.pathname === '/health' || url.pathname === '/api/v1/self-check')) {
+        return sendJson(res, 200, engine.getSelfCheck());
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/v1/tool') {
+        const body = await readJsonBody(req, 2 * 1024 * 1024);
+        const name = typeof body?.name === 'string' ? body.name.trim() : '';
+        if (!name) {
+          return sendJson(res, 400, { ok: false, error: 'tool_name_required', isError: true });
+        }
+        const args =
+          body?.args && typeof body.args === 'object' && !Array.isArray(body.args)
+            ? body.args
+            : body?.arguments && typeof body.arguments === 'object' && !Array.isArray(body.arguments)
+              ? body.arguments
+              : {};
+        if (
+          WORKSPACE_GUARDED_TOOLS.has(name) &&
+          isExcludedWorkspacePath(
+            [args, args?.workspace_path, body?.workspacePath, body?.cwd],
+            engine.pluginConfig.excludedWorkspaces,
+          )
+        ) {
+          return sendJson(res, 200, {
+            ok: true,
+            result: { skipped: true, reason: 'excluded_workspace', results: [] },
+            isError: false,
+          });
+        }
+        const out = await dispatchToolCall(engine, name, args, {
+          onConfigSaved: () => writeDaemonState(),
+        });
+        return sendJson(
+          res,
+          200,
+          out.ok
+            ? {
+                ok: true,
+                result: out.result,
+                ...(out.textSummary !== undefined ? { textSummary: out.textSummary } : {}),
+                isError: false,
+              }
+            : {
+                ok: false,
+                error: out.error,
+                isError: true,
+              },
+        );
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/v1/ingest') {
+        const body = await readJsonBody(req, 4 * 1024 * 1024);
+        const hasWs = typeof body?.workspacePath === 'string' && body.workspacePath.trim().length > 0;
+        const explicitNone = body?.workspaceScope === 'none';
+        if (!hasWs && !explicitNone) {
+          return sendJson(res, 400, { ok: false, error: 'workspace_required' });
+        }
+        if (isExcludedWorkspacePath(body, engine.pluginConfig.excludedWorkspaces)) {
+          return sendJson(res, 200, { ok: true, skipped: true, reason: 'excluded_workspace' });
+        }
+        const result = await engine.ingestExternalTurns(body);
+        return sendJson(res, 200, result);
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/v1/memory/upsert') {
+        const body = await readJsonBody(req, EXTERNAL_API_MAX_BYTES);
+        if (
+          isExcludedWorkspacePath(
+            [body, body?.workspace_path, body?.metadata],
+            engine.pluginConfig.excludedWorkspaces,
+          )
+        ) {
+          return sendJson(res, 200, { ok: true, skipped: true, reason: 'excluded_workspace' });
+        }
+        const result = await engine.upsertExternalMemory(body);
+        return sendJson(res, 200, result);
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/v1/memory/retire') {
+        const body = await readJsonBody(req, EXTERNAL_API_MAX_BYTES);
+        const result = await engine.retireExternalMemory(body);
+        return sendJson(res, 200, result);
+      }
+
+      if (req.method === 'POST' && url.pathname === '/hook/session-start') {
+        const body = await readJsonBody(req);
+        if (isExcludedWorkspacePath(body, engine.pluginConfig.excludedWorkspaces)) {
+          return sendJson(res, 200, {});
+        }
+        const result = await engine.handleSessionStart(body);
+        return sendJson(res, 200, result);
+      }
+
+      if (req.method === 'POST' && url.pathname === '/hook/pre-invocation') {
+        const body = await readJsonBody(req);
+        if (isExcludedWorkspacePath(body, engine.pluginConfig.excludedWorkspaces)) {
+          return sendJson(res, 200, {});
+        }
+        const result = await engine.handlePreInvocation(body);
+        return sendJson(res, 200, result);
+      }
+
+      if (req.method === 'POST' && url.pathname === '/hook/stop') {
+        const body = await readJsonBody(req);
+        if (isExcludedWorkspacePath(body, engine.pluginConfig.excludedWorkspaces)) {
+          return sendJson(res, 200, {});
+        }
+        sendJson(res, 200, {});
+        setImmediate(() => {
+          engine
+            .ingestTranscript({
+              ...body,
+              conversationId: body?.conversationId,
+              transcriptPath: body?.transcriptPath,
+              force: false,
+            })
+            .catch((err) => engine.logger.warn(`[agy-prime-memory] async ingest failed: ${err.message}`));
+        });
+        return;
+      }
+
+      return sendJson(res, 404, { error: 'not_found' });
+    } catch (err) {
+      const status = Number.isInteger(err?.statusCode) ? err.statusCode : 500;
+      const safeMessage = redactLogText(err?.message || 'Internal error');
+      if (status >= 500) {
+        engine.logger.error(`[agy-prime-memory] HTTP error: ${safeMessage}`);
+      }
+      if (!res.headersSent && !res.writableEnded && !res.destroyed) {
+        const headers = status === 413 || status === 408 ? { Connection: 'close' } : {};
+        sendJson(
+          res,
+          status,
+          {
+            ok: false,
+            error:
+              err?.code ||
+              (status === 413
+                ? 'payload_too_large'
+                : status === 408
+                  ? 'request_timeout'
+                  : status === 400
+                    ? 'bad_request'
+                    : 'internal_error'),
+            message: safeMessage,
+          },
+          headers,
+        );
+      }
+    }
+  });
+
+  await new Promise((resolve, reject) => {
+    httpServer.once('error', reject);
+    httpServer.listen(cfg.daemon.port || 0, listenHost, resolve);
+  });
+
+  const addr = httpServer.address();
+  const port = typeof addr === 'object' && addr ? addr.port : 0;
+  boundPort = port;
+  const localProxyBaseUrl = `http://${formatHostForUrl(listenHost)}:${port}/v1`;
+
+  writeDaemonState = () => {
+    const sc = engine.getSelfCheck();
+    atomicWriteTextSync(
+      cfg._daemonFile,
+      `${JSON.stringify(
+        {
+          port,
+          host: listenHost,
+          token,
+          pid: process.pid,
+          ready: Boolean(engine.ready),
+          configPath: sc.configPath,
+          dshMemoryDir: sc.dshMemoryDir,
+          soulDataDir: sc.soulDataDir,
+          excludedWorkspaces: sc.excludedWorkspaces,
+          startedAt,
+        },
+        null,
+        2,
+      )}\n`,
+      { mode: 0o600 },
+    );
+  };
+
+  const cleanupDaemonState = () => {
+    try {
+      if (fs.existsSync(cfg._daemonFile)) {
+        const cur = JSON.parse(fs.readFileSync(cfg._daemonFile, 'utf8'));
+        if (cur.pid === process.pid) fs.unlinkSync(cfg._daemonFile);
+      }
+    } catch {
+      // ignore
+    }
+    try {
+      onCleanup?.();
+    } catch {
+      // ignore
+    }
+  };
+
+  try {
+    await engine.init({ localProxyBaseUrl, localProxyToken });
+    writeDaemonState();
+  } catch (err) {
+    cleanupDaemonState();
+    try {
+      httpServer.close();
+    } catch {
+      // ignore
+    }
+    await engine.dispose().catch(() => {});
+    throw err;
   }
 
-  const httpOnly = process.argv.includes('--http-only');
+  const handleMcpRequest = createMcpRequestHandler({
+    invokeTool: (name, args) =>
+      dispatchToolCall(engine, name, args, {
+        onConfigSaved: () => writeDaemonState(),
+      }),
+  });
+
   let shuttingDown = false;
-  const shutdown = async () => {
+  const shutdown = async ({ exitProcess = true } = {}) => {
     if (shuttingDown) return;
     shuttingDown = true;
     cleanupDaemonState();
@@ -1234,11 +1608,16 @@ async function main() {
       // ignore
     }
     await engine.dispose();
-    process.exit(0);
+    if (exitProcess) {
+      process.exit(0);
+    }
   };
 
   process.on('SIGINT', () => void shutdown());
   process.on('SIGTERM', () => void shutdown());
+  if (process.platform === 'win32') {
+    process.on('SIGBREAK', () => void shutdown());
+  }
 
   if (!httpOnly) {
     const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
@@ -1255,12 +1634,14 @@ async function main() {
     rl.on('close', () => void shutdown());
   } else {
     process.stderr.write(
-      `[agy-prime-memory] HTTP-only test mode listening on ${formatHostForUrl(listenHost)}:${port}\n`,
+      `[agy-prime-memory] HTTP-only daemon listening on ${formatHostForUrl(listenHost)}:${port} (pid=${process.pid})\n`,
     );
   }
+
+  return { httpServer, engine, port, host: listenHost, token, shutdown };
 }
 
-main().catch((err) => {
+export function handleFatalStartupError(err) {
   if (err?.code === 'ENGINE_PACKAGE_MISSING' || /dsh-prime-memory/i.test(String(err?.message || ''))) {
     process.stderr.write(
       `[agy-prime-memory] Startup failed: core engine package (dsh-prime-memory) is missing or incomplete.\n` +
@@ -1270,7 +1651,200 @@ main().catch((err) => {
         `  2. Set \`dshPrimeMemoryPkg\` in config.json to a valid dsh-prime-memory installation path.\n`,
     );
   } else {
-    process.stderr.write(`[agy-prime-memory] Fatal startup error: ${err.stack || err.message}\n`);
+    process.stderr.write(`[agy-prime-memory] Fatal startup error: ${err?.stack || err?.message || err}\n`);
   }
   process.exit(1);
-});
+}
+
+const STANDALONE_STALE_EMPTY_LOCK_MS = 3_000;
+
+function readLockPid(lockFile) {
+  try {
+    const raw = fs.readFileSync(lockFile, 'utf8').trim();
+    if (!raw) return null;
+    if (/^\d+$/.test(raw)) return Number.parseInt(raw, 10);
+    const parsed = JSON.parse(raw);
+    return Number.isInteger(parsed?.pid) ? parsed.pid : null;
+  } catch {
+    return null;
+  }
+}
+
+function tryAcquireLockOnce(lockFile) {
+  try {
+    const fd = fs.openSync(lockFile, 'wx');
+    try {
+      fs.writeFileSync(
+        fd,
+        `${JSON.stringify({ pid: process.pid, startedAt: Date.now() })}\n`,
+        'utf8',
+      );
+    } catch (writeErr) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore
+      }
+      try {
+        fs.unlinkSync(lockFile);
+      } catch {
+        // ignore
+      }
+      throw writeErr;
+    }
+    fs.closeSync(fd);
+    return true;
+  } catch (err) {
+    if (err?.code === 'EEXIST') return false;
+    throw err;
+  }
+}
+
+function releaseOwnedLock(lockFile) {
+  try {
+    if (fs.existsSync(lockFile) && readLockPid(lockFile) === process.pid) {
+      fs.unlinkSync(lockFile);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+async function acquireStandaloneLock(cfg, lockFile) {
+  fs.mkdirSync(path.dirname(lockFile), { recursive: true });
+  const existing = await probeHealthyDaemon(cfg._daemonFile, 1200);
+  if (existing) {
+    return { acquired: false, existingDaemon: existing };
+  }
+
+  let acquired = tryAcquireLockOnce(lockFile);
+  if (!acquired) {
+    let lockPid = readLockPid(lockFile);
+    if (lockPid === null) {
+      await new Promise((r) => setTimeout(r, 60));
+      lockPid = readLockPid(lockFile);
+    }
+
+    let isStale = false;
+    if (lockPid !== null) {
+      isStale = !isPidAlive(lockPid);
+    } else {
+      try {
+        const stat = fs.statSync(lockFile);
+        isStale = Date.now() - stat.mtimeMs > STANDALONE_STALE_EMPTY_LOCK_MS;
+      } catch (statErr) {
+        isStale = statErr?.code === 'ENOENT';
+      }
+    }
+
+    if (isStale) {
+      const staleTmp = `${lockFile}.stale.${process.pid}.${Date.now()}`;
+      let wonRename = false;
+      let alreadyGone = false;
+      try {
+        fs.renameSync(lockFile, staleTmp);
+        wonRename = true;
+      } catch (renameErr) {
+        if (renameErr?.code === 'ENOENT') alreadyGone = true;
+      }
+
+      if (wonRename) {
+        const renamedPid = readLockPid(staleTmp);
+        if (renamedPid !== null && renamedPid !== process.pid && isPidAlive(renamedPid)) {
+          try {
+            fs.renameSync(staleTmp, lockFile);
+          } catch {
+            try {
+              fs.unlinkSync(staleTmp);
+            } catch {
+              // ignore
+            }
+          }
+        } else {
+          try {
+            fs.unlinkSync(staleTmp);
+          } catch {
+            // ignore
+          }
+          const healthyAfterClean = await probeHealthyDaemon(cfg._daemonFile, 1200);
+          if (healthyAfterClean) {
+            return { acquired: false, existingDaemon: healthyAfterClean };
+          }
+          acquired = tryAcquireLockOnce(lockFile);
+        }
+      } else if (alreadyGone) {
+        const healthyAfterGone = await probeHealthyDaemon(cfg._daemonFile, 1200);
+        if (healthyAfterGone) {
+          return { acquired: false, existingDaemon: healthyAfterGone };
+        }
+        acquired = tryAcquireLockOnce(lockFile);
+      }
+    }
+  }
+
+  if (acquired) {
+    return { acquired: true, existingDaemon: null };
+  }
+
+  const readyDaemon = await waitForHealthyDaemon(cfg._daemonFile, 5_000);
+  return { acquired: false, existingDaemon: readyDaemon };
+}
+
+export async function runServerMain() {
+  if (process.env.PRIME_MEMORY_BYPASS === '1') {
+    return runBypassMcpStub();
+  }
+
+  const cfg = loadPluginConfig();
+  const httpOnly = process.argv.includes('--http-only');
+  const forceStandalone = process.env.AGY_PRIME_MEMORY_STANDALONE === '1';
+  const forceProxy =
+    process.argv.includes('--proxy') || process.env.AGY_PRIME_MEMORY_USE_DAEMON === '1';
+
+  if (!httpOnly && (forceProxy || !forceStandalone)) {
+    return runStdioProxyMode(cfg);
+  }
+
+  if (forceStandalone && !httpOnly) {
+    const lockFile =
+      cfg._lockFile || path.join(cfg.dshMemoryDir, 'agy-prime-memory-daemon.lock');
+    const lockRes = await acquireStandaloneLock(cfg, lockFile);
+    if (!lockRes.acquired) {
+      if (lockRes.existingDaemon) {
+        return runStdioProxyMode(cfg, { initialDaemon: lockRes.existingDaemon });
+      }
+      throw new Error(
+        `Another Prime Memory instance holds lock (${lockFile}); refusing standalone boot to prevent SQLite races.`,
+      );
+    }
+    try {
+      return await startDaemonEngineServer({
+        cfg,
+        httpOnly: false,
+        onCleanup: () => releaseOwnedLock(lockFile),
+      });
+    } catch (bootErr) {
+      releaseOwnedLock(lockFile);
+      throw bootErr;
+    }
+  }
+
+  await startDaemonEngineServer({ cfg, httpOnly });
+}
+
+function isDirectEntry() {
+  if (!process.argv[1]) return false;
+  try {
+    const entryReal = fs.realpathSync.native(path.resolve(process.argv[1]));
+    const selfReal = fs.realpathSync.native(fileURLToPath(import.meta.url));
+    return process.platform === 'win32'
+      ? entryReal.toLowerCase() === selfReal.toLowerCase()
+      : entryReal === selfReal;
+  } catch {
+    return pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
+  }
+}
+
+if (isDirectEntry()) {
+  runServerMain().catch(handleFatalStartupError);
+}

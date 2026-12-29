@@ -3,7 +3,14 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { TranscriptCursorStore, readIncrementalTranscript } from './transcript-parser.mjs';
+import {
+  TranscriptCursorStore,
+  extractCleanUserText,
+  readIncrementalTranscript,
+  scrubAssistantSoulFraming,
+  stripInjectedBlocks,
+} from './transcript-parser.mjs';
+import { isExcludedWorkspacePath } from './config.mjs';
 import { RecallTraceStore } from './recall-trace.mjs';
 import { readSafeTailLog, redactLogText } from './log-tail.mjs';
 import { SoulManager } from './soul/manager.mjs';
@@ -265,6 +272,7 @@ export class PrimeMemoryEngine {
 
     this.recalledIds = new Map();
     this.personaInjected = new Set();
+    this.externalTurnCursors = new Map();
     this.externalMemory = new ExternalMemoryService(this);
     this.dshRunningCache = { checkedAt: 0, running: false, processes: [] };
     this.stats = {
@@ -1310,7 +1318,9 @@ export class PrimeMemoryEngine {
     return segments.join('\n\n');
   }
 
-  async handleSessionStart({ conversationId }) {
+  async handleSessionStart(payload = {}) {
+    if (isExcludedWorkspacePath(payload, this.pluginConfig.excludedWorkspaces)) return {};
+    const { conversationId } = payload;
     if (!this.ready || !this.pluginConfig.recall.enabled || this.pluginConfig.mode === 'off') return {};
     const text = await this.composeProfileInjection();
     if (!text) return {};
@@ -1364,6 +1374,9 @@ export class PrimeMemoryEngine {
   }
 
   async handlePreInvocation(payload = {}) {
+    if (isExcludedWorkspacePath(payload, this.pluginConfig.excludedWorkspaces)) {
+      return {};
+    }
     this._recallInFlight++;
     try {
       return await this._handlePreInvocationInner(payload);
@@ -1519,7 +1532,11 @@ export class PrimeMemoryEngine {
     return injectSteps.length ? { injectSteps } : {};
   }
 
-  async ingestTranscript({ conversationId, transcriptPath, force = false }) {
+  async ingestTranscript(payload = {}) {
+    if (isExcludedWorkspacePath(payload, this.pluginConfig.excludedWorkspaces)) {
+      return { queued: 0, skipped: true, reason: 'excluded_workspace' };
+    }
+    const { conversationId, transcriptPath, force = false } = payload;
     if (this.ready && this.pluginConfig.sessions?.enabled !== false && conversationId && transcriptPath) {
       try {
         this.sessionIndex?.indexAgyConversation(conversationId, transcriptPath);
@@ -1575,6 +1592,187 @@ export class PrimeMemoryEngine {
       `[agy-prime-memory] Enqueued ${messages.length} messages for distill (conv=${conversationId.slice(0, 8)}, pending=${this.runner.pendingCount}, force=${force})`,
     );
     return { queued: messages.length, pendingCount: this.runner.pendingCount };
+  }
+
+  async ingestExternalTurns(payload = {}) {
+    const hasWorkspacePath =
+      typeof payload?.workspacePath === 'string' && payload.workspacePath.trim().length > 0;
+    const isExplicitNoWorkspace = payload?.workspaceScope === 'none';
+    if (!hasWorkspacePath && !isExplicitNoWorkspace) {
+      const err = new Error('workspacePath or workspaceScope="none" is required');
+      err.statusCode = 400;
+      err.code = 'workspace_required';
+      throw err;
+    }
+
+    if (isExcludedWorkspacePath(payload, this.pluginConfig.excludedWorkspaces)) {
+      return { ok: true, skipped: true, reason: 'excluded_workspace' };
+    }
+
+    const sessionId = typeof payload?.sessionId === 'string' ? payload.sessionId.trim() : '';
+    if (!sessionId) {
+      const err = new Error('sessionId is required');
+      err.statusCode = 400;
+      err.code = 'session_id_required';
+      throw err;
+    }
+
+    if (!Array.isArray(payload?.turns)) {
+      const err = new Error('turns must be an array');
+      err.statusCode = 400;
+      err.code = 'turns_array_required';
+      throw err;
+    }
+
+    const source =
+      typeof payload?.source === 'string' && payload.source.trim()
+        ? payload.source.trim().toLowerCase()
+        : 'jarvis';
+    const workspacePath = hasWorkspacePath ? payload.workspacePath.trim() : '';
+    const title = typeof payload?.title === 'string' ? payload.title.trim() : '';
+    const force = payload?.force === true;
+
+    const cursorKey = `ext:${sessionId}`;
+    const memCursor = this.externalTurnCursors.has(sessionId)
+      ? this.externalTurnCursors.get(sessionId)
+      : -1;
+    const storeCursor = this.cursorStore.getLastStep(cursorKey);
+    let dbCursor = -1;
+    if (this.ready && this.pluginConfig.sessions?.enabled !== false && this.sessionIndex) {
+      try {
+        dbCursor = this.sessionIndex.getMaxTurnIndex(sessionId);
+      } catch {
+        dbCursor = -1;
+      }
+    }
+    const prevCursor = Math.max(memCursor, storeCursor, dbCursor);
+
+    let soulOpts;
+    try {
+      const rt = this.soul?.store?.readRuntime?.(sessionId);
+      if (rt?.active) {
+        const card = rt.characterId ? this.soul?.store?.getCard?.(rt.characterId) : null;
+        const userName = this.pluginConfig.soul?.userName?.trim() || '';
+        soulOpts = {
+          soulActive: true,
+          userName,
+          characterName: card?.name || '',
+          soulTerms: [userName, '主人'].filter(Boolean),
+        };
+      }
+    } catch {
+      // fail-open
+    }
+
+    const srcPrefix = source.replace(/[^a-zA-Z0-9]/g, '').slice(0, 12) || 'ext';
+    const sidPrefix = sessionId.replace(/[^a-zA-Z0-9]/g, '').slice(0, 10) || 'sess';
+    const cleanedTurns = [];
+    const distillMessages = [];
+    let nextCursor = prevCursor;
+    let skippedTurns = 0;
+
+    for (let i = 0; i < payload.turns.length; i++) {
+      const rawTurn = payload.turns[i];
+      if (!rawTurn || typeof rawTurn !== 'object') continue;
+
+      const turnIndex = Number.isInteger(rawTurn.turnIndex)
+        ? rawTurn.turnIndex
+        : Number.isFinite(Number(rawTurn.turnIndex))
+          ? Math.floor(Number(rawTurn.turnIndex))
+          : Math.max(nextCursor + 1, i);
+
+      if (!force && turnIndex <= prevCursor) {
+        skippedTurns++;
+        continue;
+      }
+      if (turnIndex > nextCursor) {
+        nextCursor = turnIndex;
+      }
+
+      const role = rawTurn.role === 'assistant' ? 'assistant' : 'user';
+      const ts =
+        typeof rawTurn.timestamp === 'number' && Number.isFinite(rawTurn.timestamp)
+          ? Math.floor(rawTurn.timestamp)
+          : typeof rawTurn.timestamp === 'string' && rawTurn.timestamp.trim()
+            ? Date.parse(rawTurn.timestamp) || Date.now()
+            : Date.now();
+      const rawContent = typeof rawTurn.content === 'string' ? rawTurn.content : '';
+      const cleaned =
+        role === 'user'
+          ? extractCleanUserText(rawContent)
+          : scrubAssistantSoulFraming(stripInjectedBlocks(rawContent), soulOpts);
+      if (!cleaned) continue;
+
+      cleanedTurns.push({
+        turnIndex,
+        role,
+        content: cleaned,
+        timestamp: ts,
+      });
+
+      distillMessages.push({
+        id: `${srcPrefix}_${sidPrefix}_t${turnIndex}_${role === 'assistant' ? 'a' : 'u'}`,
+        role,
+        content: cleaned.length > 12000 ? `${cleaned.slice(0, 12000)}\n[...truncated]` : cleaned,
+        timestamp: ts,
+      });
+    }
+
+    let indexRes = null;
+    if (this.ready && this.pluginConfig.sessions?.enabled !== false && cleanedTurns.length > 0) {
+      indexRes = this.sessionIndex.appendExternalTurns({
+        sessionId,
+        source,
+        workspacePath,
+        title,
+        turns: cleanedTurns,
+      });
+      if (indexRes?.skipped) {
+        return { ok: true, skipped: true, reason: indexRes.reason || 'excluded_workspace' };
+      }
+    }
+
+    if (nextCursor > prevCursor) {
+      this.externalTurnCursors.set(sessionId, nextCursor);
+      if (this.externalTurnCursors.size > 500) {
+        const oldest = this.externalTurnCursors.keys().next().value;
+        this.externalTurnCursors.delete(oldest);
+      }
+      this.cursorStore.setLastStep(cursorKey, nextCursor);
+    }
+
+    let queuedForDistill = 0;
+    if (
+      this.ready &&
+      this.pluginConfig.distill.enabled &&
+      this.pluginConfig.mode !== 'off' &&
+      distillMessages.length > 0
+    ) {
+      const mode = this.pluginConfig.mode === 'off' ? 'auto' : this.pluginConfig.mode;
+      this.runner.enqueue(
+        `${source}-${sessionId}`,
+        distillMessages,
+        mode,
+        force ? { force: true } : undefined,
+      );
+      queuedForDistill = distillMessages.length;
+      this.stats.ingestTurns++;
+      this.stats.ingestedMessages += distillMessages.length;
+      this.stats.lastIngestAt = new Date().toISOString();
+    }
+
+    return {
+      ok: true,
+      skipped: false,
+      sessionId,
+      source,
+      ingestedTurns: cleanedTurns.length,
+      indexedTurns: indexRes?.insertedTurns ?? 0,
+      totalIndexedTurns: indexRes?.totalTurns ?? null,
+      skippedTurns,
+      queuedForDistill,
+      lastIngestedTurnIndex: nextCursor,
+    };
   }
 
   // ── Explorer, Trash & Ruminate APIs (Plan 2) ───────────────────────────
@@ -2276,6 +2474,20 @@ export class PrimeMemoryEngine {
       return { cancelled: false };
     }
     return { cancelled: Boolean(this.embeddingManager.cancelRuntimeInstall()) };
+  }
+
+  getSelfCheck() {
+    return {
+      ok: true,
+      ready: Boolean(this.ready),
+      pid: process.pid,
+      configPath: this.pluginConfig._configPath || '',
+      dshMemoryDir: this.dataDir || this.pluginConfig.dshMemoryDir || '',
+      soulDataDir: this.pluginConfig._soulDataDir || '',
+      excludedWorkspaces: Array.isArray(this.pluginConfig.excludedWorkspaces)
+        ? [...this.pluginConfig.excludedWorkspaces]
+        : [],
+    };
   }
 
   getStatus() {
