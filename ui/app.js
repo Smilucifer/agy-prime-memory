@@ -640,6 +640,11 @@ async function loadSceneContent(name, family) {
   }
 }
 
+function recallSummary(entry) {
+  if (Number.isInteger(entry.queryLength)) return `查询长度 ${entry.queryLength} · 未记录原文`;
+  return entry.queryPreview || '无查询摘要';
+}
+
 async function loadRecalls() {
   state.recalls.loading = true;
   render();
@@ -1052,7 +1057,7 @@ function renderOverviewTab() {
                     </div>
                     <span class="record-id">${fmtTime(r.ts)}</span>
                   </div>
-                  <div class="recall-query">${esc(r.queryPreview || '(空查询)')}</div>
+                  <div class="recall-query">${esc(recallSummary(r))}</div>
                   <div class="kpi-meta">注入 ${(r.items || []).length} 条${r.suppressedCount ? ` · 去重压制 ${r.suppressedCount} 条` : ''}</div>
                 </div>`,
               )
@@ -1446,7 +1451,7 @@ function renderRecallsTab() {
                     </div>
                     <span class="record-id">${fmtTime(r.ts)}</span>
                   </div>
-                  <div class="recall-query">${esc(r.queryPreview || '(空查询)')}</div>
+                  <div class="recall-query">${esc(recallSummary(r))}</div>
                   ${(r.items || [])
                     .map(
                       (it) => `
@@ -1454,7 +1459,7 @@ function renderRecallsTab() {
                         <span class="pill">${esc(it.type)}</span>
                         ${it.scene ? `<span class="pill">${esc(it.scene)}</span>` : ''}
                         <span class="pill ok">${it.score}</span>
-                        <span style="margin-left:4px;">${esc(it.preview)}</span>
+                        <span style="margin-left:4px;">${esc(it.preview || (it.version != null ? 'v' + it.version : '查看记忆'))}</span>
                       </div>`,
                     )
                     .join('')}

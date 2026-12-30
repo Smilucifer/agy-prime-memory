@@ -21,7 +21,7 @@ export function formatHostForUrl(host) {
   return h.includes(':') && !(h.startsWith('[') && h.endsWith(']')) ? `[${h}]` : h;
 }
 
-function resolveRealPathForMatch(raw) {
+export function resolveRealPathForMatch(raw) {
   if (typeof raw !== 'string') return '';
   let s = raw.trim();
   if (!s) return '';

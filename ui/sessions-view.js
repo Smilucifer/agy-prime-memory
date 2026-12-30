@@ -41,6 +41,13 @@ export function highlightEscaped(rawText, terms) {
     .join('');
 }
 
+function sourceTag(source) {
+  const label = source === 'agy' ? 'AGY' : source === 'dsh' ? 'DSH'
+    : source === 'jarvis2' ? 'Jarvis 2' : source === 'jarvis' ? 'Jarvis' : source || '外部';
+  const style = source === 'agy' || source === 'dsh' ? source : 'external';
+  return `<span class="sess-src-tag ${style}">${esc(label)}</span>`;
+}
+
 export function renderSessionsTab(sess) {
   const st = sess.status;
   const counts = st?.counts || {
@@ -90,6 +97,7 @@ export function renderSessionsTab(sess) {
             <span>已索引 <strong>${counts.activeSessions}</strong> 会话</span>
             <span>AGY ${counts.agySessions}</span>
             <span>DSH ${counts.dshSessions}</span>
+            ${counts.externalSessions ? `<span>外部 ${esc(counts.externalSessions)}</span>` : ''}
             <span>人机正文 ${counts.totalTurns.toLocaleString()} 条</span>
             <span>隔离跳过 ${counts.excludedSessions}</span>
             <span>索引体积 ${fmtSize(st?.dbSizeBytes)}</span>
@@ -124,6 +132,7 @@ export function renderSessionsTab(sess) {
               ['all', '全部来源'],
               ['agy', 'AGY'],
               ['dsh', 'DSH 历史'],
+              ['jarvis', 'Jarvis'],
             ]
               .map(
                 ([val, label]) =>
@@ -167,7 +176,7 @@ export function renderSessionsTab(sess) {
                       return `
                         <div class="sess-item ${active ? 'active' : ''}" data-action="sess-open" data-id="${esc(item.sessionId)}" data-turn="${firstTurn}">
                           <div class="sess-item-head">
-                            <span class="sess-src-tag ${item.source === 'agy' ? 'agy' : 'dsh'}">${item.source === 'agy' ? 'AGY' : 'DSH'}</span>
+                            ${sourceTag(item.source)}
                             <span class="sess-ws-tag">${esc(item.workspaceName || 'Global')}</span>
                             <span class="sess-time">${esc(fmtTime(item.updatedAt))}</span>
                           </div>
@@ -201,7 +210,7 @@ export function renderSessionsTab(sess) {
                   <div class="sess-reader-head">
                     <div>
                       <div class="sess-reader-title">
-                        <span class="sess-src-tag ${reader.source === 'agy' ? 'agy' : 'dsh'}">${reader.source === 'agy' ? 'AGY' : 'DSH'}</span>
+                        ${sourceTag(reader.source)}
                         <span>${esc(reader.title)}</span>
                       </div>
                       <div class="sess-reader-sub">

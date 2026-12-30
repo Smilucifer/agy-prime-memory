@@ -209,6 +209,7 @@ export function readIncrementalTranscript(transcriptPath, conversationId, cursor
       if (text) {
         messages.push({
           id: `agy_${convPrefix}_s${step}`,
+          turnIndex: step,
           role: 'user',
           content: text,
           timestamp: ts,
@@ -220,6 +221,7 @@ export function readIncrementalTranscript(transcriptPath, conversationId, cursor
       if (text) {
         messages.push({
           id: `agy_${convPrefix}_s${step}`,
+          turnIndex: step,
           role: 'assistant',
           content: text.length > 12000 ? text.slice(0, 12000) + '\n[...truncated]' : text,
           timestamp: ts,

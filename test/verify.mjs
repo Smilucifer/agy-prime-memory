@@ -486,6 +486,10 @@ async function main() {
   fs.writeFileSync(cfgPath, JSON.stringify(isolatedConfig, null, 2), 'utf8');
 
   const isolatedEnv = {
+    // This suite checks descriptor ownership and terminates the child itself.
+    // The default detached process is exercised by verify-jarvis-singleton.
+    AGY_PRIME_MEMORY_STANDALONE: '1',
+    AGY_PRIME_MEMORY_USE_DAEMON: '0',
     AGY_PRIME_MEMORY_CONFIG: cfgPath,
     PLUGIN_DATA: tmpRoot,
     PLUGIN_ROOT: ROOT,

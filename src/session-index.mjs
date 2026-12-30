@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { DatabaseSync } from 'node:sqlite';
-import { isExcludedWorkspacePath } from './config.mjs';
+import { isExcludedWorkspacePath, resolveRealPathForMatch } from './config.mjs';
 import { extractCleanUserText } from './transcript-parser.mjs';
 
 const SCHEMA_VERSION = 1;
@@ -496,51 +496,32 @@ export class SessionIndexManager {
     try {
       this._openAndMigrate();
     } catch (err) {
-      this.logger.warn(
-        `[session-index] DB init failed (${err.message}); recreating clean index at ${this.dbPath}`,
-      );
-      this.close();
-      for (const suffix of ['', '-wal', '-shm']) {
-        const p = `${this.dbPath}${suffix}`;
-        try {
-          if (fs.existsSync(p)) fs.unlinkSync(p);
-        } catch {
-          // ignore
-        }
-      }
-      this._openAndMigrate();
+      // External sessions have no file to rescan. Never delete an unreadable index or WAL.
+      try { this.db?.close(); } catch {}
+      this.db = null;
+      throw err;
     }
   }
 
   _openAndMigrate() {
     this.db = new DatabaseSync(this.dbPath);
+    const meta = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'").get();
+    if (meta) {
+      const version = this.db.prepare("SELECT value FROM meta WHERE key='schema_version'").get();
+      if (version?.value !== String(SCHEMA_VERSION)) throw new Error('Unsupported session index schema');
+    } else if (this.db.prepare("SELECT 1 FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' LIMIT 1").get()) {
+      throw new Error('Unrecognized session index, preserving existing file');
+    }
     this.db.exec(`
       PRAGMA journal_mode = WAL;
       PRAGMA synchronous = NORMAL;
       PRAGMA busy_timeout = 3000;
       PRAGMA temp_store = MEMORY;
       PRAGMA foreign_keys = ON;
+      BEGIN IMMEDIATE;
     `);
-
-    const metaTable = this.db
-      .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='meta'")
-      .get();
-    let curVersion = 0;
-    if (metaTable) {
-      const row = this.db.prepare("SELECT value FROM meta WHERE key='schema_version'").get();
-      curVersion = Number(row?.value || 0);
-    }
-
-    if (curVersion !== SCHEMA_VERSION) {
+    if (!meta) {
       this.db.exec(`
-        DROP TRIGGER IF EXISTS turns_ai;
-        DROP TRIGGER IF EXISTS turns_ad;
-        DROP TRIGGER IF EXISTS turns_au;
-        DROP TABLE IF EXISTS turns_fts;
-        DROP TABLE IF EXISTS turns;
-        DROP TABLE IF EXISTS sessions;
-        DROP TABLE IF EXISTS meta;
-
         CREATE TABLE meta (
           key TEXT PRIMARY KEY,
           value TEXT NOT NULL
@@ -601,6 +582,16 @@ export class SessionIndexManager {
         .prepare("INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?)")
         .run(String(SCHEMA_VERSION));
     }
+    // Additive to v1, with no second copy of the user's text. Exclusion purges cascade.
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS pm_dispatch (
+        turn_id INTEGER PRIMARY KEY REFERENCES turns(id) ON DELETE CASCADE,
+        library TEXT NOT NULL,
+        mode TEXT NOT NULL,
+        force INTEGER NOT NULL DEFAULT 0
+      );
+      COMMIT;
+    `);
   }
 
   close() {
@@ -630,7 +621,7 @@ export class SessionIndexManager {
     return typeof row?.maxIdx === 'number' ? row.maxIdx : -1;
   }
 
-  appendExternalTurns({ sessionId, source = 'jarvis', workspacePath = '', title = '', turns = [] } = {}) {
+  appendExternalTurns({ sessionId, source = 'jarvis', workspacePath = '', title = '', turns = [], dispatch } = {}) {
     if (this._disposed || !sessionId || typeof sessionId !== 'string' || !sessionId.trim()) {
       return { ok: false, insertedTurns: 0, totalTurns: 0 };
     }
@@ -643,7 +634,7 @@ export class SessionIndexManager {
 
     const sid = sessionId.trim();
     const src = String(source || 'jarvis').trim().toLowerCase() || 'jarvis';
-    const normWs = normalizeWorkspacePath(workspacePath);
+    const normWs = process.platform === 'win32' ? normalizeWorkspacePath(workspacePath) : workspacePath;
     const wsName = workspaceDisplayName(normWs);
     const cleanTitle = String(title || '').trim() || sid;
     const now = Date.now();
@@ -677,6 +668,7 @@ export class SessionIndexManager {
           turnIndex,
           role,
           content,
+          skipDistill: t.skipDistill === true,
           timestamp: Math.floor(tsRaw),
         });
       }
@@ -690,6 +682,14 @@ export class SessionIndexManager {
 
     this.db.exec('BEGIN IMMEDIATE');
     try {
+      const owner = this.db.prepare('SELECT source, workspace_path FROM sessions WHERE session_id=?').get(sid);
+      // Version 1 stored a caller's lexical path, including directory junctions.
+      // Only bind that spelling to a canonical path after checking both identities.
+      if (owner && (owner.source !== src ||
+          isWorkspaceExcluded(owner.workspace_path, excludedList) ||
+          resolveRealPathForMatch(owner.workspace_path) !== resolveRealPathForMatch(normWs))) {
+        throw new Error('Session source or workspace changed');
+      }
       // NEVER use INSERT OR REPLACE on sessions because turns has ON DELETE CASCADE!
       this.db
         .prepare(
@@ -697,21 +697,13 @@ export class SessionIndexManager {
              (session_id, source, title, workspace_path, workspace_name, file_path, file_size, file_mtime_ms, created_at, updated_at, turn_count, is_excluded)
            VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, 0, 0)
            ON CONFLICT(session_id) DO UPDATE SET
-             source = COALESCE(NULLIF(excluded.source, ''), sessions.source),
+             workspace_path = excluded.workspace_path,
+             workspace_name = excluded.workspace_name,
              title = CASE
                WHEN excluded.title != '' AND excluded.title != excluded.session_id THEN excluded.title
                ELSE sessions.title
              END,
-             workspace_path = CASE
-               WHEN excluded.workspace_path != '' THEN excluded.workspace_path
-               ELSE sessions.workspace_path
-             END,
-             workspace_name = CASE
-               WHEN excluded.workspace_path != '' THEN excluded.workspace_name
-               ELSE sessions.workspace_name
-             END,
              file_mtime_ms = MAX(sessions.file_mtime_ms, excluded.file_mtime_ms),
-             updated_at = MAX(sessions.updated_at, excluded.updated_at),
              is_excluded = 0`,
         )
         .run(
@@ -727,31 +719,43 @@ export class SessionIndexManager {
         );
 
       let insertedTurns = 0;
+      let earliest = Infinity;
+      let latest = -Infinity;
+      const accepted = [];
       if (normalizedTurns.length > 0) {
         const ins = this.db.prepare(
           `INSERT OR IGNORE INTO turns (session_id, turn_index, role, content, timestamp)
            VALUES (?, ?, ?, ?, ?)`,
         );
+        const schedule = dispatch && this.db.prepare(
+          'INSERT INTO pm_dispatch(turn_id, library, mode, force) VALUES (?, ?, ?, ?)',
+        );
         for (const t of normalizedTurns) {
           const res = ins.run(sid, t.turnIndex, t.role, t.content, t.timestamp);
-          insertedTurns += Number(res?.changes || 0);
+          if (!res.changes) continue;
+          insertedTurns++;
+          earliest = Math.min(earliest, t.timestamp);
+          latest = Math.max(latest, t.timestamp);
+          if (schedule && !t.skipDistill) {
+            schedule.run(res.lastInsertRowid, dispatch.library, dispatch.mode, Number(dispatch.force));
+            accepted.push(t);
+          }
         }
       }
 
-      const agg = this.db
-        .prepare(
-          'SELECT COUNT(*) AS cnt, COALESCE(MAX(timestamp), 0) AS latestTs FROM turns WHERE session_id = ?',
-        )
-        .get(sid);
-      const totalTurns = Number(agg?.cnt || 0);
-      const latestTs = Number(agg?.latestTs || maxTurnTs);
-
-      this.db
-        .prepare('UPDATE sessions SET turn_count = ?, updated_at = MAX(updated_at, ?) WHERE session_id = ?')
-        .run(totalTurns, Math.floor(latestTs), sid);
+      // The unique insert count is exact inside this transaction. Replays
+      // must neither rescan long sessions nor advance their activity date.
+      if (insertedTurns) {
+        this.db.prepare(`
+          UPDATE sessions SET turn_count = turn_count + ?,
+            created_at = MIN(created_at, ?), updated_at = MAX(updated_at, ?)
+          WHERE session_id = ?
+        `).run(insertedTurns, earliest, latest, sid);
+      }
+      const totalTurns = this.db.prepare('SELECT turn_count FROM sessions WHERE session_id=?').get(sid).turn_count;
 
       this.db.exec('COMMIT');
-      return { ok: true, skipped: false, insertedTurns, totalTurns };
+      return { ok: true, skipped: false, insertedTurns, totalTurns, ...(dispatch ? { accepted } : {}) };
     } catch (err) {
       try {
         this.db.exec('ROLLBACK');
@@ -1296,8 +1300,8 @@ export class SessionIndexManager {
     const appendSourceCond = (condsArr, paramsArr, colName) => {
       if (srcFilter === 'all') return;
       if (srcFilter === 'jarvis') {
-        condsArr.push(`(${colName} = ? OR ${colName} LIKE ?)`);
-        paramsArr.push('jarvis', 'jarvis-%');
+        condsArr.push(`(${colName} IN (?, ?) OR ${colName} LIKE ?)`);
+        paramsArr.push('jarvis', 'jarvis2', 'jarvis-%');
       } else {
         condsArr.push(`${colName} = ?`);
         paramsArr.push(srcFilter);
@@ -1560,6 +1564,7 @@ export class SessionIndexManager {
 
   read({
     sessionId,
+    readbackPath,
     aroundTurn,
     startTurn,
     endTurn,
@@ -1585,12 +1590,19 @@ export class SessionIndexManager {
       throw new Error('Access denied: session belongs to an excluded workspace');
     }
 
-    const allTurns = this.db
-      .prepare(
-        'SELECT turn_index, role, content, timestamp FROM turns WHERE session_id = ? ORDER BY turn_index ASC, id ASC',
-      )
-      .all(session.session_id);
-
+    // Lost acknowledgements are reconciled with an exact read per role. Do not
+    // materialize the rest of a long session merely to compare its last message.
+    const exact = offset == null && aroundTurn == null && Number.isInteger(startTurn) && startTurn === endTurn;
+    const before = exact ? this.db.prepare(
+      'SELECT COUNT(*) AS n FROM turns WHERE session_id = ? AND turn_index < ?',
+    ).get(session.session_id, startTurn).n : 0;
+    const allTurns = exact
+      ? this.db.prepare(
+          'SELECT turn_index, role, content, timestamp FROM turns WHERE session_id = ? AND turn_index = ? ORDER BY id',
+        ).all(session.session_id, startTurn)
+      : this.db.prepare(
+          'SELECT turn_index, role, content, timestamp FROM turns WHERE session_id = ? ORDER BY turn_index ASC, id ASC',
+        ).all(session.session_id);
     const winRadius = Math.max(0, Math.min(12, Number(window) || 2));
     const charBudget = Math.max(1000, Math.min(40000, Number(maxChars) || 12000));
     const hasLimitTurns =
@@ -1673,7 +1685,9 @@ export class SessionIndexManager {
       });
     }
 
+    if (exact && allTurns.length) sliceStart = before;
     const actualSliceEnd = sliceStart + selected.length;
+    const totalTurns = exact ? session.turn_count : allTurns.length;
     const link = this._formatLink(session);
     const citationLines = [
       `> 引用历史会话：${link}（工作区：${session.workspace_name}，来源：${session.source.toUpperCase()}）`,
@@ -1687,16 +1701,20 @@ export class SessionIndexManager {
       sessionId: session.session_id,
       source: session.source,
       title: session.title,
-      workspacePath: session.workspace_path,
+      // Jarvis compares the original spelling on lost-ack reconciliation.
+      workspacePath: session.source === 'jarvis2' && readbackPath &&
+        !isWorkspaceExcluded(readbackPath, excludedList) &&
+        resolveRealPathForMatch(readbackPath) === resolveRealPathForMatch(session.workspace_path)
+        ? normalizeWorkspacePath(readbackPath) : session.workspace_path,
       workspaceName: session.workspace_name,
       createdAt: session.created_at,
       updatedAt: session.updated_at,
-      totalTurns: allTurns.length,
+      totalTurns,
       sliceStart,
       sliceEnd: actualSliceEnd,
       link,
       hasBefore: sliceStart > 0,
-      hasAfter: actualSliceEnd < allTurns.length,
+      hasAfter: actualSliceEnd < totalTurns,
       truncated,
       turns: selected,
       citationBlock: citationLines.join('\n'),

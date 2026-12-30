@@ -35,7 +35,9 @@
     "test:app": "node --import ./src/esm-shim-register.mjs ./test/verify-app.mjs",
     "test:sessions": "node --import ./src/esm-shim-register.mjs ./test/verify-sessions.mjs",
     "test:soul": "node --import ./src/esm-shim-register.mjs ./test/verify-soul.mjs",
-    "test:external": "node ./test/verify-external-api.mjs"
+    "test:external": "node ./test/verify-external-api.mjs",
+    "test:singleton": "node ./test/verify-jarvis-singleton.mjs",
+    "test:lifecycle": "node --test ./test/verify-lifecycle.mjs"
   },
   "devDependencies": {
     "@modelcontextprotocol/ext-apps": "^2.2.0",

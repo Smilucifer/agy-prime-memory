@@ -6,6 +6,7 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isExcludedWorkspacePath, loadPluginConfig } from './config.mjs';
+import { workspaceOf } from './memory-policy.mjs';
 import { PrimeMemoryEngine, atomicWriteTextSync } from './engine.mjs';
 import { invokeAgyCliCompletion } from './agy-llm-proxy.mjs';
 import { redactLogText } from './log-tail.mjs';
@@ -114,6 +115,8 @@ const MCP_TOOLS = [
         query: { type: 'string', description: 'Search query in Chinese or English' },
         limit: { type: 'number', description: 'Max results (1-25, default 8)' },
         family: { type: 'string', enum: ['chat', 'work'], description: 'Optional memory family filter' },
+        workspacePath: { type: 'string', description: 'Current project root. Omit for global memories only.' },
+        includeHistory: { type: 'boolean', description: 'Include time-limited facts outside their validity window.' },
         type: { type: 'string', description: 'Optional memory type filter (e.g., work_fact, work_method, persona)' },
       },
       required: ['query'],
@@ -147,6 +150,7 @@ const MCP_TOOLS = [
       type: 'object',
       properties: {
         content: { type: 'string', description: 'Concise factual memory statement' },
+        workspacePath: { type: 'string', description: 'Set the current project root for project-specific memories.' },
         type: {
           type: 'string',
           description: 'Memory type (default work_fact; e.g. work_fact, work_method, work_task, persona, instruction)',
@@ -192,7 +196,7 @@ const MCP_TOOLS = [
       type: 'object',
       properties: {
         query: { type: 'string', description: 'Keywords or phrases in Chinese or English (space-separated for AND)' },
-        source: { type: 'string', enum: ['all', 'agy', 'dsh'], description: 'Filter by source (default all)' },
+        source: { type: 'string', enum: ['all', 'agy', 'dsh', 'jarvis', 'jarvis2'], description: 'Filter by source (default all)' },
         workspace: { type: 'string', description: 'Optional workspace name or path filter' },
         role: { type: 'string', enum: ['all', 'user', 'assistant'], description: 'Filter by speaker role (default all)' },
         limit: { type: 'number', description: 'Max sessions returned (1-30, default 10)' },
@@ -567,7 +571,7 @@ const MCP_TOOLS = [
       type: 'object',
       properties: {
         query: { type: 'string' },
-        source: { type: 'string', enum: ['all', 'agy', 'dsh'] },
+        source: { type: 'string', enum: ['all', 'agy', 'dsh', 'jarvis', 'jarvis2'] },
         workspace: { type: 'string' },
         role: { type: 'string', enum: ['all', 'user', 'assistant'] },
         limit: { type: 'number' },
@@ -1509,6 +1513,17 @@ export async function startDaemonEngineServer({ cfg = loadPluginConfig(), httpOn
             isError: false,
           });
         }
+        if (name === 'memory_add' || name === 'memory_search') {
+          const hostWorkspace = workspaceOf({ workspacePath: body.workspacePath, cwd: body.cwd });
+          const toolWorkspace = workspaceOf({ workspacePath: args.workspacePath || args.workspace_path, cwd: args.cwd });
+          if (hostWorkspace && toolWorkspace && hostWorkspace !== toolWorkspace) {
+            return sendJson(res, 400, { ok: false, error: 'workspace_mismatch', isError: true });
+          }
+          args.workspacePath = hostWorkspace || toolWorkspace;
+        }
+        if (name === 'app_session_read' && body.workspacePath) {
+          args.readbackPath = body.workspacePath;
+        }
         const out = await dispatchToolCall(engine, name, args, {
           onConfigSaved: () => writeDaemonState(),
         });
@@ -1569,7 +1584,8 @@ export async function startDaemonEngineServer({ cfg = loadPluginConfig(), httpOn
         if (isExcludedWorkspacePath(body, engine.pluginConfig.excludedWorkspaces)) {
           return sendJson(res, 200, {});
         }
-        const result = await engine.handleSessionStart(body);
+        const result = await engine.handleSessionStart(body, commit => res.once('finish', commit));
+        if (res.destroyed) return;
         return sendJson(res, 200, result);
       }
 
@@ -1578,7 +1594,9 @@ export async function startDaemonEngineServer({ cfg = loadPluginConfig(), httpOn
         if (isExcludedWorkspacePath(body, engine.pluginConfig.excludedWorkspaces)) {
           return sendJson(res, 200, {});
         }
-        const result = await engine.handlePreInvocation(body);
+        // A cancelled client must not consume a revision it never received.
+        const result = await engine.handlePreInvocation(body, commit => res.once('finish', commit));
+        if (res.destroyed) return;
         return sendJson(res, 200, result);
       }
 
@@ -1705,9 +1723,11 @@ export async function startDaemonEngineServer({ cfg = loadPluginConfig(), httpOn
   });
 
   let shuttingDown = false;
+  const signals = process.platform === 'win32' ? ['SIGINT', 'SIGTERM', 'SIGBREAK'] : ['SIGINT', 'SIGTERM'];
   const shutdown = async ({ exitProcess = true } = {}) => {
     if (shuttingDown) return;
     shuttingDown = true;
+    for (const signal of signals) process.off(signal, requestShutdown);
     cleanupDaemonState();
     try {
       httpServer.close();
@@ -1721,11 +1741,7 @@ export async function startDaemonEngineServer({ cfg = loadPluginConfig(), httpOn
   };
   requestShutdown = () => void shutdown({ exitProcess: true });
 
-  process.on('SIGINT', () => void shutdown());
-  process.on('SIGTERM', () => void shutdown());
-  if (process.platform === 'win32') {
-    process.on('SIGBREAK', () => void shutdown());
-  }
+  for (const signal of signals) process.on(signal, requestShutdown);
 
   if (!httpOnly) {
     const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });

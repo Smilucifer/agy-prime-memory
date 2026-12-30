@@ -186,6 +186,8 @@ async function main() {
     env: {
       ...process.env,
       AGY_PRIME_MEMORY_CONFIG: tmpCfgPath,
+      AGY_PRIME_MEMORY_STANDALONE: '1',
+      AGY_PRIME_MEMORY_USE_DAEMON: '0',
       PLUGIN_DATA: tmpRoot,
       PLUGIN_ROOT: ROOT,
     },
