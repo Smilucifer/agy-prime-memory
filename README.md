@@ -18,6 +18,8 @@
 
 </div>
 
+[架构与接入指南](architecture.md) 面向准备接入新宿主或继续开发的维护者，包含进程与数据流图、项目约定的生命周期、可重复的 HTTP 示例和回归测试入口。
+
 ---
 
 ## 运行模式（独立开箱 / 共享兼容）
@@ -235,6 +237,7 @@ cp config.example.json config.json
 
 ```text
 agy-prime-memory/
+├── architecture.md              # 架构设计、宿主接入、交付恢复与扩展指南
 ├── plugin.json                  # Antigravity 原生插件清单
 ├── agy-market.json              # AGY Market 伴随扩展清单（分类、标签与升级保留路径）
 ├── mcp_config.json              # MCP Server 启动配置（通过 ${PLUGIN_ROOT}/src/boot.mjs）
@@ -252,7 +255,13 @@ agy-prime-memory/
 │   ├── esm-shim.mjs             # 跨平台 ESM 模块解析垫片（兼容 dsh-prime-memory 依赖）
 │   ├── esm-shim-register.mjs    # Node module.register 启动注册入口
 │   ├── server.mjs               # MCP stdio Server + 本地 Hook/API HTTP Daemon
+│   ├── daemon.mjs               # 单例守护进程、启动锁与就绪交接
 │   ├── engine.mjs               # L0–L3 检索、图谱、向量、蒸馏与热重载引擎
+│   ├── decisions.mjs            # 用户意图、临时例外与项目约定识别
+│   ├── memory-lifecycle.mjs     # 按主题更新、撤销及过滤项目约定
+│   ├── memory-policy.mjs        # 工作区与会话身份、记录可见性和版本
+│   ├── scoped-runner.mjs        # 隔离模型提取批次及共享汇总的输入
+│   ├── distill-dispatch.mjs     # 外部轮次的持久化交接、确认与重试
 │   ├── config.mjs               # 零配置自动路径解析与配置合并
 │   ├── hook-client.mjs          # 极轻量 fail-open Hook 客户端
 │   ├── agy-llm-proxy.mjs        # agy CLI stream-json 蒸馏代理（防递归）
