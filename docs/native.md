@@ -4,7 +4,9 @@
 
 正式主库和个人库应位于插件管理范围之外。双库部署、登录保活、停写和恢复见[双库部署与故障恢复](managed-libraries.md)。
 
-**PM-J1 实验边界**：J1 没有老项目，不做项目迁移，第一阶段仅在 `scripts/project.mjs init-lab` 新建的独立实验库中开放项目登记、移交与联合恢复（见[独立库接入说明](project-wire.md)），不改正式库、无部署。原生格式 1 主库和个人库拒绝实验登记，禁止将实验目录填入双库配置。
+**已有格式 1 双库**　升级独立运行包时保留两库、身份清单、激活清单与授权。不要重新初始化、克隆换代或重新签发凭据。程序回退及版本匹配检查见[受管双库运维手册](managed-libraries.md#停写与恢复)。
+
+**PM-J1 实验边界**　项目登记、移交与联合恢复只在 `scripts/project.mjs init-lab` 新建的[独立实验库](project-wire.md)中开放。J1 没有旧项目需要迁移。格式 1 主库和个人库拒绝实验登记，禁止将实验目录填入双库配置。
 
 ## 在独立目录试跑
 
@@ -125,9 +127,9 @@ Jarvis 2.0 联调需已安装的 `tsx` 与项目依赖，SecondBrain 使用 Hub 
 
 ### 宿主接入
 
-Antigravity、Jarvis 2.0 与 SecondBrain 共用同一个独立内核、同一套库身份（`library_id` + `generation`）与就绪约束，由 PM 侧 [src/host-contract.mjs](../src/host-contract.mjs) 统一校验，同时各自使用正当路径与最小权限：
+Antigravity、Jarvis 2.0 与 SecondBrain 遵循[统一的宿主契约](../src/host-contract.mjs)。每条通道单独核对目标库的 `library_id` 和 `generation`。回环地址和端口可能在重启后变化，重连时重新读取描述文件，并按原有权限核验身份。
 
-- **Antigravity (AGY)**：通过 `mcp_config.json`（`src/boot.mjs`）和 `hooks.json`（`src/hook-client.mjs`）接入主库，使用主库 `agy-prime-memory-daemon.json` 服务令牌。
+- **Antigravity (AGY)** 通过 `mcp_config.json`（`src/boot.mjs`）和 `hooks.json`（`src/hook-client.mjs`）接入主库，使用主库 `agy-prime-memory-daemon.json` 服务令牌。旧安装可能直接运行 `src/server.mjs` 并预加载 `src/esm-shim-register.mjs`。该兼容入口不加载 DSH。换版时核对这两个配置中的实际代码目录，并检查常驻 MCP 客户端是否已经重载。
 - **Jarvis 2.0（项目通道）**：保留现有 Hook、`/api/v1/ingest` 与 `/api/v1/tool`，连接主库 `agy-prime-memory-daemon.json`，由工作区允许列表严格限制范围。
 - **Jarvis 2.0（个人通道）**：保留 Jarvis 个人 V2 接口，连接独立个人库的 `prime-host.json` 并使用 `jarvis2-personal` 专属授权，与项目主库严格分离。
 - **SecondBrain**：保留 SecondBrain V2 接口（`GET /api/v1/self-check`、`POST /api/v2/context`、`/api/v2/memory/*`、`/api/v2/operations/*`），通过 `prime_memory_dir` 与 `prime_memory_grant`（`secondbrain` 专属授权）连接主库 `prime-host.json`。仅带 `--context` 的授权可读受限全局上下文，项目记录、外部回写、仅供搜索、已过期与已暂停记忆不提供给该查询。

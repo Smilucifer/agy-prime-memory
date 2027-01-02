@@ -2,6 +2,8 @@
 
 Prime Memory 使用独立的 Node.js 内置 SQLite 内核，让用户在对话中建立、更正和取消项目约定，同时为 Antigravity、Jarvis 2.0 与 SecondBrain 提供统一的库身份、授权与条件写入能力。
 
+**当前部署基线**　2027-01-02，一套 Windows 受管双库从 `263f57b` 升级到 `3c5567d`。两版使用相同的格式 1。此次更换了运行包与宿主加载的代码，沿用两库各自的身份、代次和授权。既有库不需要执行 DSH 迁移或 J1 登记。见[本次切换与回退实测](docs/independent-core-acceptance.md#独立运行包正式接管)。
+
 | 你想做什么 | 从哪里开始 |
 | --- | --- |
 | 在隔离目录首次试跑独立内核 | [独立内核运行手册](docs/native.md#在独立目录试跑) |
@@ -32,22 +34,30 @@ Prime Memory 使用独立的 Node.js 内置 SQLite 内核，让用户在对话�
 
 ## 进程与数据流
 
-每个记忆库由单个本机守护进程协调写入，仅监听回环地址。宿主后端持有对应授权或服务令牌，守护进程统一执行身份校验、范围隔离与事务提交。
+每个记忆库由一个本机守护进程协调写入，仅监听回环地址。宿主后端持有对应授权或服务令牌。下图中两条数据路径分别执行相同的校验和事务逻辑，保活程序只管理进程，不转发记忆请求。
 
 ```mermaid
 flowchart TD
-    AGY["Antigravity MCP / Hook"] --> Boot["boot.mjs / hook-client.mjs"]
-    JarvisProj["Jarvis 2.0 项目通道"] --> HTTP["server.mjs · 本机 HTTP"]
-    JarvisPers["Jarvis 2.0 个人 V2"] --> HTTP
-    SB["SecondBrain V2"] --> HTTP
-    Boot --> HTTP
-    HTTP --> Contract["host-contract.mjs · 内核/身份/就绪校验"]
-    Contract --> Engine["core-engine.mjs / core-api.mjs"]
-    Engine --> Learn["core-learning.mjs · 许可与项目约定"]
-    Learn --> Store["core-store.mjs · prime.sqlite 单事务"]
-    Engine --> Store
-    Store --> Views["FTS5 / 可选向量 / L2 摘要 / L3 画像"]
+    Login["Windows 登录启动脚本"] --> Sup["supervise.mjs · 每个受管根目录一个实例"]
+    Sup -. 探测与独立重启 .-> Primary["主库守护进程"]
+    Sup -. 探测与独立重启 .-> Personal["个人库守护进程"]
+    AGY["Antigravity MCP / Hook"] --> Primary
+    JP["Jarvis 2.0 项目通道"] --> Primary
+    SB["SecondBrain V2"] --> Primary
+    JU["Jarvis 2.0 个人 V2"] --> Personal
+    Primary --> P[("primary/prime.sqlite")]
+    Personal --> U[("personal/prime.sqlite")]
 ```
+
+库内请求从 `server.mjs` 进入 `core-engine.mjs` 或 `core-api.mjs`。涉及归档和学习时，`core-learning.mjs` 判断许可，`core-store.mjs` 在目标库内提交变更。重试时按该库的身份、来源及回执核实结果。
+
+### 如何判断双库就绪
+
+1. **确认保活实例。** [保活程序](scripts/supervise.mjs) 每次启动生成新的 `supervisorInstanceId`。Windows 复用单例命名管道，POSIX 保留 SQLite 单例锁并通过 Unix 域套接字应答。`--status` 比对受管根目录摘要、进程号、启动时间及实例标识。即使操作系统复用了 PID，缺少对应实例应答也会判为未就绪。
+2. **分别确认两个库。** 每个角色都要通过配置、身份和代次校验，实时认证健康响应还要与记录的进程和端点一致。主库和个人库分别退避、重启。一个角色恢复期间，另一个健康进程可以继续运行。
+3. **合并判断。** 保活实例有效、心跳未过期、未暂停或停止、快照与两个角色实时检查均通过，顶层才返回 `ready=true`。`--once` 只探测两库，可用来区分保活故障与库故障。
+
+有序暂停或停止时，保活程序把 `status.json` 顶层和两个角色的 `ok`、`ready` 一并设为 `false`，保留进程信息供核对。进程被强制结束时可能来不及更新快照。运维判断以[同版本实时检查](docs/managed-libraries.md#启动与观察)为准。
 
 ### 数据落盘位置
 
@@ -63,7 +73,7 @@ flowchart TD
 
 ## 三宿主统一契约与接入边界
 
-三个宿主使用**同一个独立内核、同一套库身份（`library_id` + `generation`）与就绪约束**，由 PM 侧 [src/host-contract.mjs](src/host-contract.mjs) 统一把关（包括仅允许 `independent` 内核、回环地址白名单、`libraryBinding` 核对与就绪探活）。但各宿主保持各自的正当路径与最小权限，不互相借用凭据或越权读库：
+三个宿主共用 [PM 宿主契约](src/host-contract.mjs)。每个通道绑定目标库自己的 `library_id` 和 `generation`，核实独立内核、回环地址与就绪状态。库身份用于确认连接目标，操作权限由服务令牌或该来源的授权决定。主库和个人库使用不同身份，凭据不可互换。
 
 ```text
 Antigravity (AGY)
@@ -111,14 +121,14 @@ SecondBrain
 
 ---
 
-## 正式接入、J1 边界与离线恢复区分
+## 换版与恢复边界
 
-- **既有正式库历史事实**：2027-01-02，一套本地部署在备份、停写与副本核验后切换到独立内核（主库 5,994 条记录，3,526 条有效、2,468 条已撤回，3,808 轮缺少独占归属证据的历史隔离保存；详见[切换记录](docs/independent-core-acceptance.md#正式切换记录)）。既有格式 1 库保留其 `migration.json`、授权与双库保活约束。
-- **PM-J1 实验边界**：J1 没有老项目，不做项目迁移，仅在 `scripts/project.mjs init-lab` 创建的全新独立实验库中开放第一阶段项目登记、移交与联合恢复。不改正式库、无部署；正式主库、个人库及保活入口拒绝带实验标记的库。
-- **现行离线维护恢复 vs 冻结历史迁移**：
-  - **现行单库维护与恢复**（`scripts/core.mjs` + `src/core-recovery.mjs`）：用于独立库的 `status`、`grant`、`revoke`、`snapshot`、`clone`、`move`、`freeze` 与带最终位置证明的 `restore`。
-  - **现行实验库联合恢复**（`scripts/project-recovery.mjs` + `src/project-recovery.mjs`）：仅面向 PM-J1 实验库，冻结权威原库、核验宿主证明与检查点、发布前可中止、提交后仅允许向前恢复并清空旧授权。
-  - **已冻结的历史 DSH 迁移/跨格式回退**（`archive/dsh/`）：包含原 `scripts/migrate.mjs`、`rebind-jarvis.mjs`、`src/core-migrate.mjs`、`legacy-roundtrip.mjs` 与旧专测。仅作历史归档留存，不作为主包运行或日常恢复手段。
+| 场景 | 操作与约束 |
+| --- | --- |
+| 格式 1 程序升级或回退 | [停写、冷备并核验](docs/managed-libraries.md#停写与恢复)，切换经双向验证的程序包，保留最新数据、回执、撤回、`migration.json` 与授权。单独检查 AGY 的 MCP 与 Hook 实际加载路径，退出仍使用旧代码的客户端 |
+| 独立库数据恢复 | 使用 [`scripts/core.mjs`](scripts/core.mjs) 管理快照、克隆、搬迁与冻结。原身份恢复须核实当前事件链、最终位置和宿主差异，遵循[离线恢复流程](docs/native.md#离线维护) |
+| PM-J1 项目登记、移交与联合恢复 | 仅面向 `init-lab` 新建的独立实验库。无旧项目需要迁移。正式双库拒绝实验标记。实验库按[联合恢复协议](docs/joint-recovery.md)核验宿主证明与检查点，提交后只允许向前恢复并清空旧授权 |
+| 历史 DSH 跨格式迁移 | [冻结工具与说明](archive/dsh/README.md)仅保存在源码仓库。运行包不包含该工具链，日常接管无需安装 DSH |
 
 ---
 
@@ -126,6 +136,7 @@ SecondBrain
 
 | 现象 | 排查方向 |
 | --- | --- |
+| 两库可访问，保活却未就绪 | 用当前运行包的 `--status` 查看 `reason`、`supervisorCheckReason` 和心跳，再对照 `--once`。部署任务退出后重新检查，不能仅凭缓存或存活的 PID 判定成功 |
 | 宿主连不上或启动拒绝就绪 | 核对 `GET /health` 与 `GET /api/v1/self-check` 的 `ready`、`library_id`、`generation`、`memoryDir` 与 `libraryBinding`；确认未缓存旧端口或已失效授权 |
 | 对话历史里有原话，但未自动召回 | 检查工作区真实路径、排除列表、`distill.enabled`、是否被“不要记住”或撤回拦截、是否已过期或为 `search_only` |
 | 条件写入返回 `409` 或 `401` | `401` 检查授权是否已轮换或吊销；`409` 检查记录修订冲突或键级取消标记，先调用 `operations/resolve` 与 `memory/resolve` 核实，禁止拿最新修订覆盖未知写 |

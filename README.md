@@ -21,9 +21,15 @@
 **主发行包随附文档（仅以下 4 份）**：
 - [独立内核运行手册](docs/native.md)：独立库试跑、授权、条件写入、现行离线维护恢复与三宿主接入说明。
 - [双库部署与故障恢复](docs/managed-libraries.md)：已激活格式 1 主库与个人库的保活、健康检查、停写与恢复。
-- [PM-J1 独立实验库接入说明](docs/project-wire.md) 与[离线联合恢复](docs/joint-recovery.md)：J1 没有老项目，不做项目迁移，第一阶段仅在 `init-lab` 新建的独立实验库中开放项目登记与联调，不改正式库、无部署；原生格式 1 主库与个人库拒绝实验登记。
+- [PM-J1 独立实验库接入说明](docs/project-wire.md) 与[离线联合恢复](docs/joint-recovery.md)适用于 `init-lab` 新建的独立实验库。J1 没有旧项目需要迁移，正式双库拒绝实验登记。
 
-> 架构指南与设计/验收类文档仅包含在完整源码仓库中，见文末[源码仓库文档](#源码仓库文档仅完整源码仓含有)。
+> 在完整源码仓库中，从[架构与接入指南](architecture.md)了解数据流和进程边界。运行包用户可直接查阅[双库运维手册](docs/managed-libraries.md)。
+
+## 独立运行包接管
+
+2027-01-02，一套 Windows 双库部署完成从 `263f57b` 到 `3c5567d` 的程序切换。正式主库与个人库继续使用格式 1，保留各自的身份、代次和授权。旧程序已退出，回退包离线保存。AGY、Jarvis 2.0 和 SecondBrain 的实际接入模块已在新副本上通过往返验证，PM-J1 仍限实验库使用。
+
+升级已有部署时，先核对宿主入口，再按[停写与恢复](docs/managed-libraries.md#停写与恢复)换包。待部署任务退出后，使用当前运行包的[实时检查命令](docs/managed-libraries.md#启动与观察)，用 `--status` 检查保活实例，再用 `--once` 探测两库。完整源码仓库提供[六阶段演练与切换记录](docs/independent-core-acceptance.md#独立运行包正式接管)。
 
 ---
 
@@ -60,7 +66,7 @@ node src/boot.mjs --http-only
 
 ## 三宿主接入与接口边界
 
-Antigravity、Jarvis 2.0 与 SecondBrain 共用同一个独立 SQLite 内核、同一套库身份（`library_id` + `generation`）与就绪约束，由 PM 侧 [src/host-contract.mjs](src/host-contract.mjs) 统一校验，但各宿主保持各自的正当路径与最小权限：
+Antigravity、Jarvis 2.0 与 SecondBrain 通过 [PM 宿主契约](src/host-contract.mjs)核验目标库和就绪状态。主库与个人库各有自己的 `library_id` 和 `generation`。每个通道只使用该库授予的权限。
 
 | 宿主与通道 | 接入路径与凭据 | 保持不变的接口与权限边界 |
 | --- | --- | --- |
@@ -202,6 +208,7 @@ agy-prime-memory/
 npm run setup
 npm run core -- status <library-dir>
 npm run supervise -- <managed-root> --status
+npm run supervise -- <managed-root> --once
 ```
 
 - PM-J1 实验库命令（`npm run project -- ...` 与 `npm run project:recovery -- ...`）须按受控子命令与参数执行，实际示例见 [docs/project-wire.md](docs/project-wire.md) 与 [docs/joint-recovery.md](docs/joint-recovery.md)。
@@ -238,7 +245,7 @@ npm run test:soul
 主发行包仅随附 `docs/native.md`、`docs/managed-libraries.md`、`docs/project-wire.md`、`docs/joint-recovery.md`。以下架构、设计与验收文档仅保存在完整源码仓库中：
 
 - [架构与接入指南](architecture.md)：三宿主统一契约、进程与数据流、可重复 HTTP 示例与改动入口。
-- [独立内核设计](docs/independent-core.md) 与[对抗式验收清单](docs/independent-core-acceptance.md#正式切换记录)：数据边界、历史切换快照与故障对抗验收。
+- [独立内核设计](docs/independent-core.md) 与[对抗式验收清单](docs/independent-core-acceptance.md#正式切换记录)涵盖首次数据迁移、同格式程序接管和故障复核。
 - [PM-J1 项目记忆协议](docs/project-memory.md)、[Jarvis 2.0 宿主交接单](docs/jarvis-2-handoff.md)与[八项复核记录](docs/project-memory-review.md)。
 
 ---
