@@ -1,11 +1,9 @@
 import fs from 'node:fs';
-import path from 'node:path';
 import {
-  expandHome,
+  loadPluginConfig,
   formatHostForUrl,
+  predatesBoot,
   isExcludedWorkspacePath,
-  resolveConfigPath,
-  resolveDefaultMemoryDir,
 } from './config.mjs';
 
 /**
@@ -47,54 +45,9 @@ async function readStdin() {
   });
 }
 
-function normalizeWinPath(raw) {
-  if (!raw || typeof raw !== 'string') return '';
-  let s = raw.trim();
-  if (!s) return '';
-  if (/^file:\/\//i.test(s)) {
-    try {
-      s = decodeURIComponent(s.replace(/^file:\/\//i, ''));
-    } catch {
-      s = s.replace(/^file:\/\//i, '');
-    }
-    if (process.platform === 'win32' && /^\/[a-zA-Z]:/.test(s)) {
-      s = s.slice(1);
-    }
-  }
-  s = expandHome(s);
-  let resolved = path.resolve(s).replace(/\\/g, '/');
-  if (!/^([a-zA-Z]:)?\/$/.test(resolved)) {
-    resolved = resolved.replace(/\/+$/, '');
-  }
-  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
-}
-
 function loadHookConfig() {
-  const cfgPath = resolveConfigPath();
-  let memDir = '';
-  let excludedWorkspaces = [];
-  try {
-    if (fs.existsSync(cfgPath)) {
-      const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8').replace(/^\uFEFF/, ''));
-      if (typeof cfg?.dshMemoryDir === 'string' && cfg.dshMemoryDir.trim()) {
-        memDir = path.resolve(expandHome(cfg.dshMemoryDir.trim()));
-      }
-      if (Array.isArray(cfg?.excludedWorkspaces)) {
-        excludedWorkspaces = cfg.excludedWorkspaces
-          .map((w) => (typeof w === 'string' ? w.trim() : ''))
-          .filter(Boolean);
-      }
-    }
-  } catch {
-    // use default
-  }
-  if (!memDir) {
-    memDir = resolveDefaultMemoryDir();
-  }
-  return {
-    daemonFile: path.join(memDir, 'agy-prime-memory-daemon.json'),
-    excludedWorkspaces,
-  };
+  const cfg = loadPluginConfig();
+  return { daemonFile: cfg._daemonFile, excludedWorkspaces: cfg.excludedWorkspaces, binding: cfg.libraryBinding };
 }
 
 function isExcludedWorkspace(payload, excludedList) {
@@ -110,7 +63,7 @@ async function main() {
     failOpen();
   }
 
-  const { daemonFile, excludedWorkspaces } = loadHookConfig();
+  const { daemonFile, excludedWorkspaces, binding } = loadHookConfig();
   if (isExcludedWorkspace(payload, excludedWorkspaces)) {
     failOpen();
   }
@@ -131,13 +84,18 @@ async function main() {
     failOpen();
   }
   if (!daemon?.port || !daemon?.token) failOpen();
+  if (binding) {
+    if (!daemon.ready || predatesBoot(daemon.startedAt) || daemon.library_id !== binding.library_id || daemon.generation !== binding.generation ||
+        daemon.host !== '127.0.0.1' || !Number.isSafeInteger(daemon.pid) || daemon.pid <= 0) failOpen();
+    try { process.kill(daemon.pid, 0); } catch { failOpen(); }
+  }
 
   const timeoutMs = eventName === 'stop' ? 600 : eventName === 'session-start' ? 1500 : 1800;
   const host = formatHostForUrl(daemon.host);
 
   try {
     const resp = await fetch(`http://${host}:${daemon.port}/hook/${eventName}`, {
-      method: 'POST',
+      method: 'POST', redirect: 'error',
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${daemon.token}`,

@@ -4,11 +4,53 @@ Prime Memory 让用户在对话中建立、更正和取消项目约定。用户�
 
 | 你想做什么 | 从哪里开始 |
 | --- | --- |
-| 拉取后先跑通一次 | [本地验证](#本地验证) |
-| 把记忆接到另一个客户端 | [宿主接入](#宿主接入) |
-| 改进记忆的判断、更新或召回 | [一条约定的生命周期](#一条约定的生命周期) |
-| 排查漏记、重复、串项目或重启后丢失 | [交付与恢复](#交付与恢复) · [故障定位](#故障定位) |
-| 扩展功能并选择回归测试 | [改动入口](#改动入口) |
+| 拉取后先在隔离库验证 | [新库试跑](docs/native.md#在独立目录试跑) |
+| 把记忆接到另一个客户端 | [正式接入与新协议](#正式接入与新协议) · [双宿主接入](docs/native.md#宿主接入) |
+| 改进记忆的判断、更新或召回 | [独立内核入口](#独立内核入口) · [学习资格和遗忘](docs/independent-core.md#学习资格与遗忘) |
+| 运维两库、检查就绪和保活 | [双库部署与故障恢复](docs/managed-libraries.md) |
+| 核对切换、回退和故障恢复 | [切换记录](docs/independent-core-acceptance.md#正式切换记录) · [回退步骤](docs/native.md#两个宿主怎样跟随回退包) |
+| 参与下一版项目记忆开发 | [项目记忆协议](docs/project-memory.md) · [Jarvis 2.0 交接单](docs/jarvis-2-handoff.md) · [对抗复核](docs/project-memory-review.md) |
+| 参与独立内核开发或规划旧库迁移 | [独立内核设计与迁移计划](docs/independent-core.md) |
+
+## 独立内核入口
+
+新库默认走 [独立引擎](src/core-engine.mjs) 导出的 `PrimeMemoryEngine`。操作示例、离线管理及授权步骤见[运行手册](docs/native.md)。独立测试使用 `npm run test:core`。完整仓库仍保留旧适配器，用于已明确绑定的旧库。
+
+| 职责 | 实现与验收 |
+| --- | --- |
+| 选择运行时 | [配置](src/config.mjs) 确认目录和内核，[服务](src/server.mjs) 按选择加载。Hook 复用同一配置。独立发行目录不包含旧适配器 |
+| L0 到 L1 | [采集和学习](src/core-learning.mjs) 按来源、会话、消息和父轮次核对资格。明确决定、会话归档和待提取任务在同一事务完成 |
+| 撤回与恢复 | [主库](src/core-store.mjs) 保存库身份、修订、证据、操作回执、取消标记和派生任务。[条件写入](src/core-api.mjs) 区分历史终态与当前版本 |
+| 召回与派生 | [引擎](src/core-engine.mjs) 先检查工作区、时效和可见性，再按预算组织上下文。按范围版本发布 L2 项目摘要与 L3 全局偏好 |
+| 运维 | [管理命令](scripts/core.mjs) 调用[恢复模块](src/core-recovery.mjs)。`status` 输出记录、隔离历史、来源统计、回退阻断项与脱敏授权摘要；备份、克隆和搬迁有不同的身份与授权语义 |
+| 可选检索 | [向量检索](src/core-vectors.mjs) 只编码允许自动召回的本地记录。模型返回后按当前范围和修订再次核实，失败时降级到全文检索 |
+| 宿主 | [双端联调](test/verify-hosts.mjs) 真实加载 Jarvis 2.0 的个人库模块和 SecondBrain 的队列。凭据只交给本机后端，每个来源独立授权，同库同代轮换 `grant_id` 时旧令牌立即失效而新授权可凭精确回执与修订继续撤回/更新。参见[测试库配置](docs/native.md#第二阶段联调) |
+| 旧库 | [离线迁移](src/core-migrate.mjs) 与 [迁移命令](scripts/migrate.mjs) 核对独立库绑定历史证明，提供兼容性演练（`rehearsal`）、可逆历史隔离与批量核验（`verify-history`）、Jarvis v1 遗忘墓碑迁移，以及前置检查防冻结的回退与恢复入口（`rollback-check`/`rollback`/`rollback-retry`/`rollback-abort`/`verify`）。[旧格式回放与核验](src/legacy-roundtrip.mjs) 对照冻结检查点复读导出物并保持 `recordsOnly`/原生历史来源区分。参考[双向演练步骤](docs/native.md#从旧库副本导入)和[回归用例](test/verify-migration.mjs) |
+| 回归 | [真实服务](test/verify-core.mjs)、[事件排列](test/verify-orders.mjs)、[恢复](test/verify-recovery.mjs)、[独立目录与进程中断](test/verify-clean.mjs) |
+
+## 正式接入与新协议
+
+2027-01-02，一套本地部署在备份、停写和副本核验后切换到独立内核。主库 5,994 条记录，3,526 条有效，2,468 条已撤回。缺少独占归属证据的 3,808 轮历史隔离保存。两个宿主已接入，双向回退在副本完成。见[切换范围和限制](docs/independent-core-acceptance.md#正式切换记录)。拉取源码不会自动迁移现有库。
+
+```text
+当前的 Jarvis 2.0
+  项目会话 → 工作区授权 → 主库 Hook 与归档 → 原生项目约定
+  个人保存与查询 → 个人专用授权 → 独立个人库
+当前的 SecondBrain
+  业务数据库与同步队列 → 专用授权 → 主库条件写入与受限上下文
+```
+
+项目按本机资料授权。某次切换只启用三个仓库，其他可信仓库也可单独加入。项目记忆许可和工作树写权限分开。现有工作区采用真实路径，当前内核不会替 Jarvis 创建项目文件。
+
+**下一版 PM-J1 仍处在设计阶段。** Jarvis 统一精简页和工程页的工作空间，维护私有文档或明确获准的仓库 Markdown。PM 负责受权归档、个人记忆、原生项目知识、跨客户端归属和操作核实。一个范围只有一个当前知识来源。移交时同时切换写入、主动检索和调用前注入，防止旧约定重新出现。
+
+- [接口与状态转换](docs/project-memory.md) 规定现有 v1 项目链路和新协议的边界，包含请求、回执和断点恢复。
+- [Jarvis 会话交接](docs/jarvis-2-handoff.md) 按文件列出改造步骤和联调证据。
+- [复核与设计样例](docs/project-memory-review.md) 记录三项现有行为复现和八项设计验收。样例不连接正式库。
+
+## 旧适配器参考
+
+**下文仅用于维护 legacy 适配器。** 旧表名、扫描、v1 外部写入和待提取队列均有版本差异。当前独立库请按[运行手册](docs/native.md)操作。
 
 ## 设计取舍
 
@@ -30,7 +72,7 @@ npm run test:lifecycle
 
 [生命周期测试](test/verify-lifecycle.mjs) 在临时目录创建两个项目、独立记忆库和会话索引，通过真实引擎和本机模拟模型验证写入、召回与恢复。它不需要用户的模型账号。读代码时可先找 `ordinary conversation updates project decisions` 用例，再沿 `ingestExternalTurns` 和 `handlePreInvocation` 进入引擎。
 
-> **试跑自己的宿主之前先隔离数据。** 默认配置会探测并复用已有 DSH 记忆库。用 `AGY_PRIME_MEMORY_CONFIG` 指向仓库外的测试配置，显式设置独立的 `dshMemoryDir`、`sessions.dbPath` 和 `soul.dataDir`。如需隔离历史来源，参照上述测试同时使用临时用户目录并关闭 `sessions.includeDsh`。配置字段见 [config.example.json](config.example.json)。
+> **试跑自己的宿主之前先隔离数据。** 旧适配器可能复用已有 DSH 记忆库。用 `AGY_PRIME_MEMORY_CONFIG` 指向仓库外的测试配置，显式设置独立的 `dshMemoryDir`、`sessions.dbPath` 和 `soul.dataDir`。如需隔离历史来源，参照上述测试同时使用临时用户目录并关闭 `sessions.includeDsh`。配置字段见 [config.example.json](config.example.json)。
 
 ## 进程与职责
 
@@ -57,7 +99,7 @@ flowchart TD
     Runner -->|仅共享材料| Shared["L2 场景与 L3 画像"]
 ```
 
-- **启动与复用**。[boot.mjs](src/boot.mjs) 注册 ESM 兼容层、检查依赖，默认进入 [server.mjs](src/server.mjs) 的 stdio 代理。代理探测已有服务，必要时拉起 [daemon.mjs](src/daemon.mjs)。后者在记忆目录争用启动锁，获锁者初始化引擎，其他进程等待现有实例就绪。关闭一个代理不会关闭共享服务。
+- **启动与复用**。[boot.mjs](src/boot.mjs) 默认进入 [server.mjs](src/server.mjs) 的 stdio 代理。代理探测已有服务，必要时拉起 [daemon.mjs](src/daemon.mjs)。后者在记忆目录争用启动锁，获锁者初始化引擎，其他进程等待现有实例就绪。关闭一个代理不会关闭共享服务。
 - **原生事件**。[hooks.json](hooks.json) 将三个事件交给 [hook-client.mjs](src/hook-client.mjs)。它读取服务描述文件并短时等待。服务未就绪或超时时返回空结果，让对话继续。它不负责启动服务。
 - **运行时适配**。[engine.mjs](src/engine.mjs) 组装 `dsh-prime-memory` 的存储、检索、向量服务和蒸馏器。[scoped-runner.mjs](src/scoped-runner.mjs) 在提取和汇总时施加本项目的工作区与可见性规则。升级运行时要验证这层适配，尤其是待处理消息、回调时机和写入接口。
 - **工作台与角色卡**。[ui/](ui/) 通过 MCP 工具展示和管理数据。[Soul](src/soul/) 单独维护角色卡、绑定与暂停状态。关闭记忆召回后，角色卡仍可独立工作。需要整段会话隔离时，宿主应在调用前执行排除策略。
@@ -74,7 +116,9 @@ flowchart TD
 | 提取缓冲与进度 | 记忆目录的 `pending.json`、`agy-transcript-cursors.json` | 前者含待处理消息，后者记录增量进度。二者不能互相替代。 |
 | 进程与诊断 | 记忆目录的 `agy-prime-memory-daemon.json`、`agy-recall-trace.jsonl` | 服务描述文件含凭据。新召回追踪记录会话摘要标识、查询长度、耗时与命中元数据。不要把运行数据提交进仓库。 |
 
-**会话历史与长期记忆有不同的保留语义。** 识别到“不要记住”时，该条用户消息及对应回复跳过自动形成约定和模型蒸馏。开启会话索引时，清洗后的对话仍可按授权回查。若宿主承诺完全不留存，应在发送前跳过采集。配置远程蒸馏或向量服务时，相应输入可能离开本机。
+> **同时使用个人库和项目库时**，请为每个库指定独立的 `dshMemoryDir`、`sessions.dbPath` 和 `soul.dataDir`，同时限制各自可扫描的历史来源。共用 `PLUGIN_DATA` 时只改记忆目录，默认会话索引仍然共用，另一个库可以读到原库的历史，相同轮次也可能被当成重放。不要把共享索引整份复制到每个库。
+
+**会话历史与长期记忆有不同的保留语义。** 识别到“不要记住”时，当前实现会跳过该用户消息和同批对应回复的自动学习。旧适配器不提取缺少同组用户许可的分包回复。新内核可核对带父轮次的分包，要求完全不留存时在采集前跳过整组。开启会话索引时，清洗后的对话仍可按授权回查。配置远程蒸馏或向量服务时，相应输入可能离开本机。后续设计与验证见[学习资格与遗忘](docs/independent-core.md#学习资格与遗忘)和[对抗式验收清单](docs/independent-core-acceptance.md)。
 
 ## 一条约定的生命周期
 
@@ -111,7 +155,9 @@ flowchart TD
 | --- | --- | --- |
 | Antigravity 原生对话 | `POST /hook/stop`，传 `conversationId`、`transcriptPath` 和工作区 | 服务先回复空结果，再由 [transcript-parser.mjs](src/transcript-parser.mjs) 按游标增量读取对话文件。 |
 | Jarvis 或自建客户端的对话 | `POST /api/v1/ingest`，提交已完成的用户与助手消息 | 宿主保存会话与轮次标识，确认写入前可重试。不要同时通过原生 Stop 上报同一轮。 |
-| 外部系统已有的结构化事实 | `POST /api/v1/memory/upsert` 和 `POST /api/v1/memory/retire` | [external-memory.mjs](src/external-memory.mjs) 按 `source_id` 和 `external_key` 幂等维护来源记录。需要仅供查询时传 `recall_policy` 为 `search_only`。 |
+| 外部系统已有的结构化事实 | `POST /api/v1/memory/upsert` 和 `POST /api/v1/memory/retire` | [external-memory.mjs](src/external-memory.mjs) 按 `source_id` 和 `external_key` 定位记录。需要仅供查询时传 `recall_policy` 为 `search_only`。 |
+
+**结构化写入的重试限制。** 同一外部标识可以复用记录 ID，但当前 `upsert` 重放可能增加版本或恢复已撤回记录，`retire` 的 `noop` 也可能出现在写入失败时。宿主应保留原始标识和待核实状态。已有可信 ID 时可用 `app_get_record` 核对当前内容及撤回标记。归属或结果不明时停止重发。下文按轮次重试的规则只适用于对话归档。
 
 ### 从一个新客户端走通对话
 

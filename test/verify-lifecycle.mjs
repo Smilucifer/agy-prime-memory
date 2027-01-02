@@ -544,6 +544,40 @@ test('a message-wide opt-out also vetoes earlier sentences, code and assistant r
   } finally { engine.runner.enqueue = saved; engine.pluginConfig.distill.enabled = false; }
 });
 
+test('split veto survives an outstanding handoff, truncation and restart', async () => {
+  for (const restart of [false, true]) {
+    engine.pluginConfig.distill.enabled = true;
+    const id = 'split-' + restart;
+    const saved = engine.runner.enqueue;
+    const calls = [];
+    let release;
+    engine.runner.enqueue = (_, messages, mode, opts) => { release = opts.onTurnDone; };
+    await ingest(id, 0, 'backlog', 'ready');
+    await ingest(id, 2, 'allowed', 'normal');
+    for (const [turnIndex, role, content] of [[4, 'user', 'x'.repeat(25000) + '不要记住'], [5, 'assistant', 'private']]) {
+      await engine.ingestExternalTurns({ source: 'jarvis2', sessionId: id, workspacePath: project,
+        turns: [{ turnIndex, role, content, interaction_id: 'blocked', parent_turn_index: 4 }] });
+    }
+    if (restart) {
+      await server.shutdown({ exitProcess: false });
+      const cfg = loadPluginConfig();
+      cfg.distill.enabled = true;
+      server = await startDaemonEngineServer({ cfg, httpOnly: true });
+      engine = server.engine;
+    }
+    const original = restart ? engine.runner.enqueue : saved;
+    try {
+      engine.runner.enqueue = (_, messages, mode, opts) => {
+        calls.push(...messages.map(m => m.turnIndex));
+        opts.onTurnDone(0);
+      };
+      if (!restart) release(0);
+      await engine.dispatch.flush(id);
+      assert.deepEqual(calls.filter(n => n >= 2), [2, 3]);
+    } finally { engine.runner.enqueue = original; engine.pluginConfig.distill.enabled = false; }
+  }
+});
+
 test('withdrawal before the original turn survives a restart and permits newer choices', async () => {
   engine.pluginConfig.distill.enabled = true;
   const id = 'late-before-default';

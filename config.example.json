@@ -1,6 +1,6 @@
 {
-  "dshMemoryDir": "",
-  "dshPrimeMemoryPkg": "",
+  "kernel": "independent",
+  "memoryDir": "",
   "mode": "auto",
   "excludedWorkspaces": [],
   "daemon": {
@@ -21,6 +21,7 @@
   },
   "distill": {
     "enabled": true,
+    "modelEnabled": false,
     "backend": "agy-cli",
     "minMessages": 4,
     "idleSeconds": 180,
@@ -41,6 +42,7 @@
     }
   },
   "embedding": {
+    "localFeatures": false,
     "mirror": "https://hf-mirror.com",
     "proxy": "",
     "allowLocalModels": true,
@@ -66,7 +68,7 @@
   },
   "sessions": {
     "enabled": true,
-    "includeDsh": true,
+    "includeDsh": false,
     "dbPath": "",
     "syncIntervalMs": 20000
   }

@@ -21,6 +21,8 @@ import { asMessage, DistillDispatch } from './distill-dispatch.mjs';
 import { scopedPipeline } from './scoped-runner.mjs';
 import { skipMemory } from './decisions.mjs';
 import { MemoryLifecycle } from './memory-lifecycle.mjs';
+import { atomicWriteTextSync } from './atomic-file.mjs';
+export { atomicWriteTextSync };
 
 const DOMAIN_HINT =
   '以下内容按记忆域分块：chat=用户个人画像（User Narrative Profile），work=团队工作准则（Team Operating Doctrine）。' +
@@ -161,65 +163,6 @@ function clampNum(raw, fallback, min, max, round = false) {
   if (!Number.isFinite(n)) return fallback;
   const v = round ? Math.round(n) : n;
   return Math.min(Math.max(v, min), max);
-}
-
-function sleepSync(ms) {
-  try {
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-  } catch {
-    const end = Date.now() + ms;
-    while (Date.now() < end) {
-      // fallback spin
-    }
-  }
-}
-
-export function atomicWriteTextSync(filePath, content, { mode } = {}) {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const tmp = `${filePath}.tmp-${process.pid}-${crypto.randomBytes(3).toString('hex')}`;
-  try {
-    const useMode = process.platform !== 'win32' && typeof mode === 'number';
-    fs.writeFileSync(tmp, content, useMode ? { encoding: 'utf8', mode } : 'utf8');
-    if (useMode) {
-      try {
-        fs.chmodSync(tmp, mode);
-      } catch {
-        // ignore chmod failures on filesystems without POSIX mode bits
-      }
-    }
-    let lastErr = null;
-    for (let attempt = 0; attempt < 5; attempt++) {
-      try {
-        fs.renameSync(tmp, filePath);
-        lastErr = null;
-        break;
-      } catch (err) {
-        lastErr = err;
-        const code = err?.code;
-        if ((code === 'EPERM' || code === 'EBUSY' || code === 'EACCES') && attempt < 4) {
-          sleepSync(25 * (attempt + 1));
-          continue;
-        }
-        throw err;
-      }
-    }
-    if (lastErr) throw lastErr;
-  } catch (err) {
-    for (let attempt = 0; attempt < 3; attempt++) {
-      try {
-        if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
-        break;
-      } catch (unlinkErr) {
-        const code = unlinkErr?.code;
-        if ((code === 'EPERM' || code === 'EBUSY' || code === 'EACCES') && attempt < 2) {
-          sleepSync(25 * (attempt + 1));
-          continue;
-        }
-        break;
-      }
-    }
-    throw err;
-  }
 }
 
 export class PrimeMemoryEngine {
@@ -1665,7 +1608,12 @@ export class PrimeMemoryEngine {
     }
 
     const cleanedTurns = [];
-    let skipDistill = false;
+    // v1 has no parent field. Only a complete single-interaction envelope
+    // can establish consent. Never pair a detached reply with queued users.
+    const users = payload.turns.filter(t => t?.role === 'user');
+    const parent = users.length === 1 ? users[0] : null;
+    const permitted = parent && !skipMemory(extractCleanUserText(String(parent.content || ''))) &&
+      parent.learning_allowed !== false && parent.learning !== 'deny';
     let nextCursor = prevCursor;
     let skippedTurns = 0;
 
@@ -1702,7 +1650,13 @@ export class PrimeMemoryEngine {
       if (!cleaned) continue;
 
       // Evaluate before either the 24k archive or 12k model truncation.
-      if (role === 'user') skipDistill = skipMemory(cleaned);
+      const declaredParent = rawTurn.parent_turn_index ?? rawTurn.parentTurnIndex;
+      const skipDistill = role === 'user'
+        ? skipMemory(cleaned) || rawTurn.learning_allowed === false || rawTurn.learning === 'deny'
+        : !permitted || (declaredParent != null && declaredParent !== parent.turnIndex) ||
+          (declaredParent == null && rawTurn.interaction_id == null && Number.isInteger(parent.turnIndex) &&
+            ![turnIndex, turnIndex - 1].includes(parent.turnIndex)) ||
+          (rawTurn.interaction_id ?? null) !== (parent.interaction_id ?? null);
       cleanedTurns.push({
         turnIndex,
         role,

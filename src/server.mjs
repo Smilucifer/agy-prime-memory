@@ -5,9 +5,16 @@ import http from 'node:http';
 import path from 'node:path';
 import readline from 'node:readline';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { isExcludedWorkspacePath, loadPluginConfig } from './config.mjs';
+import {
+  isExcludedWorkspacePath,
+  loadPluginConfig,
+  resolveConfigPath,
+  predatesBoot,
+  resolveRealPathForMatch,
+} from './config.mjs';
 import { workspaceOf } from './memory-policy.mjs';
-import { PrimeMemoryEngine, atomicWriteTextSync } from './engine.mjs';
+import { atomicWriteTextSync } from './atomic-file.mjs';
+import { hostRequest, capabilities, contextCount } from './core-api.mjs';
 import { invokeAgyCliCompletion } from './agy-llm-proxy.mjs';
 import { redactLogText } from './log-tail.mjs';
 
@@ -43,7 +50,7 @@ export function computeCodeVersion() {
     // fall back to SERVER_INFO.version
   }
   hash.update(`pkg:${pkgVersion}\n`);
-  for (const rel of ['server.mjs', 'engine.mjs', 'daemon.mjs']) {
+  for (const rel of fs.readdirSync(__dirname).filter(n => n.endsWith('.mjs')).sort()) {
     const filePath = path.resolve(__dirname, rel);
     try {
       const st = fs.statSync(filePath);
@@ -169,6 +176,8 @@ const MCP_TOOLS = [
       type: 'object',
       properties: {
         ids: { type: 'array', items: { type: 'string' }, description: 'Array of L1 record IDs to retire' },
+        expected_revision: { type: 'string', description: 'Revision observed before a single-record change' },
+        revisions: { type: 'object', description: 'Observed revision for each ID in a batch' },
       },
       required: ['ids'],
     },
@@ -335,7 +344,7 @@ const MCP_TOOLS = [
     description: 'Soft-delete (retire) selected L1 records.',
     inputSchema: {
       type: 'object',
-      properties: { ids: { type: 'array', items: { type: 'string' } } },
+      properties: { ids: { type: 'array', items: { type: 'string' } }, expected_revision: { type: 'string' }, revisions: { type: 'object' } },
       required: ['ids'],
     },
     _meta: APP_ONLY_META,
@@ -345,7 +354,7 @@ const MCP_TOOLS = [
     description: 'Restore retired L1 records back into active FTS5 + vector search.',
     inputSchema: {
       type: 'object',
-      properties: { ids: { type: 'array', items: { type: 'string' } } },
+      properties: { ids: { type: 'array', items: { type: 'string' } }, expected_revision: { type: 'string' }, revisions: { type: 'object' } },
       required: ['ids'],
     },
     _meta: APP_ONLY_META,
@@ -920,77 +929,352 @@ export function readDaemonDescriptor(daemonFile) {
   }
 }
 
-export async function probeHealthyDaemon(daemonFile, timeoutMs = 1500) {
-  const info = readDaemonDescriptor(daemonFile);
-  if (!info || !info.port || !info.token) return null;
-  if (info.ready === false) return null;
-  if (Number.isInteger(info.pid) && !isPidAlive(info.pid)) return null;
-  const host = formatHostForUrl(info.host || '127.0.0.1');
+export function isManagedConfig(cfg) {
+  return Boolean(cfg && cfg.libraryBinding !== undefined && cfg.libraryBinding !== null);
+}
+
+function normalizeExpectedBinding(bindingOrCfg) {
+  if (!bindingOrCfg || typeof bindingOrCfg !== 'object') return null;
+  const raw = 'libraryBinding' in bindingOrCfg ? bindingOrCfg.libraryBinding : bindingOrCfg;
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    const err = createHttpError(400, 'invalid_library_binding', 'Invalid libraryBinding configuration');
+    err.managed = true;
+    throw err;
+  }
+  const library_id = typeof raw.library_id === 'string' ? raw.library_id.trim() : '';
+  const generation = typeof raw.generation === 'string' ? raw.generation.trim() : '';
+  if (!library_id || !generation) {
+    const err = createHttpError(
+      400,
+      'invalid_library_binding',
+      'Managed libraryBinding requires non-empty library_id and generation',
+    );
+    err.managed = true;
+    throw err;
+  }
+  return { library_id, generation };
+}
+
+function getExpectedMemoryDir(cfg) {
+  if (!cfg || typeof cfg !== 'object') return '';
+  const raw =
+    cfg.kernel === 'independent'
+      ? cfg.memoryDir || cfg.dshMemoryDir
+      : cfg.dshMemoryDir || cfg.memoryDir;
+  return typeof raw === 'string' ? raw.trim() : '';
+}
+
+export function assertManagedDaemonConfig(cfg) {
+  const binding = normalizeExpectedBinding(cfg);
+  if (!binding) return null;
+  if (cfg.kernel !== 'independent') {
+    const err = createHttpError(
+      400,
+      'library_binding_requires_independent_kernel',
+      'Managed libraryBinding requires independent kernel',
+    );
+    err.managed = true;
+    throw err;
+  }
+  const memDir = getExpectedMemoryDir(cfg);
+  if (!memDir) {
+    const err = createHttpError(
+      400,
+      'managed_memory_dir_missing',
+      'Managed daemon requires an existing memory directory',
+    );
+    err.managed = true;
+    throw err;
+  }
+  let stat;
   try {
-    const resp = await fetch(`http://${host}:${info.port}/health`, {
+    stat = fs.lstatSync(memDir);
+    if (stat.isDirectory()) {
+      for (const name of ['prime.sqlite', 'migration.json']) {
+        const part = fs.lstatSync(path.join(memDir, name));
+        if (!part.isFile() || part.size === 0) { stat = null; break; }
+      }
+    }
+  } catch {
+    stat = null;
+  }
+  if (!stat || !stat.isDirectory()) {
+    const err = createHttpError(
+      400,
+      'managed_memory_dir_missing',
+      'Managed daemon memory directory does not exist',
+    );
+    err.managed = true;
+    throw err;
+  }
+  return { binding, memoryDir: memDir };
+}
+
+const SAFE_CRASH_IDENT_RE = /^[A-Za-z][A-Za-z0-9_.-]{0,47}$/;
+const HEX_SECRET_RE = /^[0-9a-f]{24,}$/i;
+
+function sanitizeCrashKindField(raw, fallback) {
+  if (typeof raw !== 'string') return fallback;
+  const s = raw.trim();
+  if (!s || !SAFE_CRASH_IDENT_RE.test(s)) return fallback;
+  if (HEX_SECRET_RE.test(s)) return fallback;
+  if (/^(?:sk-|sk_|hf_|aiza|bearer|token|secret|key)/i.test(s)) return fallback;
+  return s;
+}
+
+export function formatRedactedCrashSummary(kind, err) {
+  const safeKind = sanitizeCrashKindField(kind, 'crash');
+  const errName =
+    err && typeof err === 'object' ? sanitizeCrashKindField(err.name, 'Error') : 'Error';
+  const errCode =
+    err && typeof err === 'object'
+      ? sanitizeCrashKindField(
+          typeof err.code === 'string' || typeof err.code === 'number' ? String(err.code) : '',
+          'none',
+        )
+      : 'none';
+  return `[agy-prime-memory] managed crash (kind=${safeKind}, name=${errName}, code=${errCode})`;
+}
+
+function isLoopbackHost(rawHost) {
+  if (rawHost === undefined || rawHost === null || rawHost === '') return true;
+  const candidate = String(rawHost).trim();
+  if (!candidate) return true;
+  const unwrapped =
+    candidate.startsWith('[') && candidate.endsWith(']')
+      ? candidate.slice(1, -1).trim()
+      : candidate;
+  return ALLOWED_LOOPBACK_HOSTS.has(unwrapped.toLowerCase());
+}
+
+function parseProbeArgs(timeoutMsOrOpts = 1500, maybeOpts = {}) {
+  let timeoutMs = 1500;
+  let opts = maybeOpts && typeof maybeOpts === 'object' ? maybeOpts : {};
+  if (typeof timeoutMsOrOpts === 'number' && Number.isFinite(timeoutMsOrOpts)) {
+    timeoutMs = timeoutMsOrOpts;
+  } else if (timeoutMsOrOpts && typeof timeoutMsOrOpts === 'object') {
+    opts = timeoutMsOrOpts;
+    if (typeof opts.timeoutMs === 'number' && Number.isFinite(opts.timeoutMs)) {
+      timeoutMs = opts.timeoutMs;
+    }
+  }
+  const cfg = opts.cfg && typeof opts.cfg === 'object' ? opts.cfg : null;
+  const managed = Boolean(opts.managed || isManagedConfig(cfg) || opts.expectedBinding);
+  let expectedBinding = null;
+  if (opts.expectedBinding !== undefined && opts.expectedBinding !== null) {
+    expectedBinding = normalizeExpectedBinding(opts.expectedBinding);
+  } else if (isManagedConfig(cfg)) {
+    expectedBinding = normalizeExpectedBinding(cfg);
+  }
+  const expectedMemoryDir =
+    typeof opts.expectedMemoryDir === 'string' && opts.expectedMemoryDir.trim()
+      ? opts.expectedMemoryDir.trim()
+      : getExpectedMemoryDir(cfg);
+  return {
+    timeoutMs: Math.max(100, timeoutMs),
+    managed,
+    expectedBinding,
+    expectedMemoryDir,
+    allowVersionRestart: opts.allowVersionRestart,
+    cfg,
+  };
+}
+
+function matchesExpectedDaemon(info, health, { managed, expectedBinding, expectedMemoryDir }) {
+  if (!info || typeof info !== 'object') return false;
+  if (!health || typeof health !== 'object') return false;
+  if (health.ok !== true || health.ready !== true) return false;
+  if (!Number.isInteger(health.pid) || health.pid <= 0) return false;
+  if (!isPidAlive(health.pid)) return false;
+  if (managed && (!Number.isInteger(info.pid) || info.pid <= 0)) return false;
+  if (Number.isInteger(info.pid) && health.pid !== info.pid) return false;
+
+  if (typeof info.library_id === 'string' && info.library_id.trim()) {
+    if (health.library_id !== info.library_id) return false;
+  }
+  if (typeof info.generation === 'string' && info.generation.trim()) {
+    if (health.generation !== info.generation) return false;
+  }
+  if (expectedBinding) {
+    if (info.library_id !== expectedBinding.library_id) return false;
+    if (info.generation !== expectedBinding.generation) return false;
+    if (health.library_id !== expectedBinding.library_id) return false;
+    if (health.generation !== expectedBinding.generation) return false;
+  }
+
+  const healthMemDir =
+    (typeof health.memoryDir === 'string' && health.memoryDir.trim()) ||
+    (typeof health.dshMemoryDir === 'string' && health.dshMemoryDir.trim()) ||
+    '';
+  if (expectedMemoryDir) {
+    const normExpected = resolveRealPathForMatch(expectedMemoryDir);
+    if (managed && !healthMemDir) return false;
+    if (healthMemDir && resolveRealPathForMatch(healthMemDir) !== normExpected) return false;
+    if (
+      typeof info.dshMemoryDir === 'string' &&
+      info.dshMemoryDir.trim() &&
+      resolveRealPathForMatch(info.dshMemoryDir) !== normExpected
+    ) {
+      return false;
+    }
+  }
+  if (
+    typeof info.dshMemoryDir === 'string' &&
+    info.dshMemoryDir.trim() &&
+    healthMemDir &&
+    resolveRealPathForMatch(info.dshMemoryDir) !== resolveRealPathForMatch(healthMemDir)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export async function probeLiveDaemon(daemonFile, timeoutMsOrOpts = 1500, maybeOpts = {}) {
+  const parsed = parseProbeArgs(timeoutMsOrOpts, maybeOpts);
+  const info = readDaemonDescriptor(daemonFile);
+  if (!info || !Number.isInteger(info.port) || info.port <= 0 || info.port > 65535) return null;
+  if (typeof info.token !== 'string' || !info.token) return null;
+  if (info.ready === false || predatesBoot(info.startedAt)) return null;
+  if (!isLoopbackHost(info.host)) return null;
+
+  if (parsed.managed) {
+    if (!Number.isInteger(info.pid) || info.pid <= 0 || !isPidAlive(info.pid)) return null;
+  } else if (info.pid !== undefined) {
+    if (!Number.isInteger(info.pid) || info.pid <= 0 || !isPidAlive(info.pid)) return null;
+  }
+
+  if (parsed.expectedBinding) {
+    if (info.library_id !== parsed.expectedBinding.library_id) return null;
+    if (info.generation !== parsed.expectedBinding.generation) return null;
+  }
+  if (
+    parsed.expectedMemoryDir &&
+    typeof info.dshMemoryDir === 'string' &&
+    info.dshMemoryDir.trim() &&
+    resolveRealPathForMatch(info.dshMemoryDir) !== resolveRealPathForMatch(parsed.expectedMemoryDir)
+  ) {
+    return null;
+  }
+
+  const host = formatHostForUrl(info.host || '127.0.0.1');
+  let resp;
+  try {
+    resp = await fetch(`http://${host}:${info.port}/health`, {
       method: 'GET',
       headers: {
         Authorization: `Bearer ${info.token}`,
       },
-      signal: AbortSignal.timeout(timeoutMs),
+      redirect: 'error',
+      signal: AbortSignal.timeout(parsed.timeoutMs),
     });
-    if (!resp.ok) return null;
-    const health = await resp.json();
-    if (health?.ok === true && health?.ready === true) {
-      const runningCodeVersion =
-        (typeof health.codeVersion === 'string' && health.codeVersion.trim()) ||
-        (typeof info.codeVersion === 'string' && info.codeVersion.trim()) ||
-        '';
-      const localCodeVersion = getCodeVersion();
-      if (
-        runningCodeVersion !== localCodeVersion &&
-        process.env.AGY_PRIME_MEMORY_AUTO_RESTART !== '0'
-      ) {
-        let shutdownOk = false;
-        try {
-          const shutdownResp = await fetch(`http://${host}:${info.port}/api/v1/shutdown`, {
-            method: 'POST',
-            headers: {
-              Authorization: `Bearer ${info.token}`,
-            },
-            signal: AbortSignal.timeout(Math.min(timeoutMs, 1500)),
-          });
-          shutdownOk = Boolean(shutdownResp?.ok);
-        } catch {
-          shutdownOk = false;
-        }
-        if (!shutdownOk) {
-          try {
-            if (info.pid && Number.isInteger(info.pid) && info.pid !== process.pid) {
-              process.kill(info.pid, 'SIGTERM');
-            }
-          } catch {
-            // ignore SIGTERM fallback failure
-          }
-        }
-        const stopDeadline = Date.now() + 2500;
-        while (Date.now() < stopDeadline) {
-          const pidAlive = Number.isInteger(info.pid) ? isPidAlive(info.pid) : false;
-          const curDesc = readDaemonDescriptor(daemonFile);
-          const stillSame = curDesc && curDesc.pid === info.pid && curDesc.port === info.port;
-          if (!pidAlive && !stillSame) break;
-          await new Promise((r) => setTimeout(r, 100));
-        }
-        return null;
-      }
-      return { ...info, ...(runningCodeVersion ? { codeVersion: runningCodeVersion } : {}), health };
-    }
-    return null;
   } catch {
     return null;
   }
+  if (resp.status !== 200) return null;
+
+  let health;
+  try {
+    health = await resp.json();
+  } catch {
+    return null;
+  }
+
+  if (!matchesExpectedDaemon(info, health, parsed)) return null;
+
+  const runningCodeVersion =
+    (typeof health.codeVersion === 'string' && health.codeVersion.trim()) ||
+    (typeof info.codeVersion === 'string' && info.codeVersion.trim()) ||
+    '';
+  return { ...info, ...(runningCodeVersion ? { codeVersion: runningCodeVersion } : {}), health };
 }
 
-export async function waitForHealthyDaemon(daemonFile, timeoutMs = 15_000) {
+async function stopUnmanagedDaemonForVersion(live, daemonFile, timeoutMs = 1500) {
+  if (!live || live.health?.managed === true) return false;
+  if (!Number.isInteger(live.port) || live.port <= 0 || !live.token) return false;
+  if (!isLoopbackHost(live.host)) return false;
+
+  const host = formatHostForUrl(live.host || '127.0.0.1');
+  let shutdownResp = null;
+  let shutdownOk = false;
+  try {
+    shutdownResp = await fetch(`http://${host}:${live.port}/api/v1/shutdown`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${live.token}`,
+      },
+      redirect: 'error',
+      signal: AbortSignal.timeout(Math.min(timeoutMs, 1500)),
+    });
+    shutdownOk = Boolean(shutdownResp?.ok);
+  } catch {
+    shutdownOk = false;
+  }
+
+  // Avoid signalling unrelated processes: only fall back to SIGTERM for an unmanaged
+  // legacy daemon that explicitly lacks /api/v1/shutdown (HTTP 404) AND is re-verified
+  // on /health with the exact same daemon token and PID.
+  if (!shutdownOk && shutdownResp?.status === 404) {
+    const verified = await probeLiveDaemon(daemonFile, Math.min(timeoutMs, 800));
+    if (
+      verified &&
+      verified.health?.managed !== true &&
+      Number.isInteger(live.pid) &&
+      verified.pid === live.pid &&
+      verified.health?.pid === live.pid &&
+      verified.port === live.port &&
+      verified.token === live.token &&
+      live.pid !== process.pid
+    ) {
+      try {
+        process.kill(live.pid, 'SIGTERM');
+      } catch {
+        // ignore SIGTERM fallback failure
+      }
+    }
+  }
+
+  const stopDeadline = Date.now() + 2500;
+  while (Date.now() < stopDeadline) {
+    const pidAlive = Number.isInteger(live.pid) ? isPidAlive(live.pid) : false;
+    const curDesc = readDaemonDescriptor(daemonFile);
+    const stillSame = curDesc && curDesc.pid === live.pid && curDesc.port === live.port;
+    if (!pidAlive && !stillSame) break;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  return true;
+}
+
+export async function probeHealthyDaemon(daemonFile, timeoutMsOrOpts = 1500, maybeOpts = {}) {
+  const parsed = parseProbeArgs(timeoutMsOrOpts, maybeOpts);
+  const live = await probeLiveDaemon(daemonFile, parsed.timeoutMs, parsed);
+  if (!live) return null;
+
+  // Never stop a healthy managed daemon due to differing code versions or unmanaged clients.
+  if (parsed.managed || live.health?.managed === true) {
+    return live;
+  }
+  if (parsed.allowVersionRestart === false || process.env.AGY_PRIME_MEMORY_AUTO_RESTART === '0') {
+    return live;
+  }
+
+  const runningCodeVersion =
+    (typeof live.codeVersion === 'string' && live.codeVersion.trim()) ||
+    (typeof live.health?.codeVersion === 'string' && live.health.codeVersion.trim()) ||
+    '';
+  const localCodeVersion = getCodeVersion();
+  if (runningCodeVersion !== localCodeVersion) {
+    await stopUnmanagedDaemonForVersion(live, daemonFile, parsed.timeoutMs);
+    return null;
+  }
+  return live;
+}
+
+export async function waitForHealthyDaemon(daemonFile, timeoutMs = 15_000, opts = {}) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const remaining = Math.max(200, Math.min(1500, deadline - Date.now()));
-    const healthy = await probeHealthyDaemon(daemonFile, remaining);
+    const healthy = await probeLiveDaemon(daemonFile, remaining, opts);
     if (healthy) return healthy;
     await new Promise((r) => setTimeout(r, 150));
   }
@@ -1271,40 +1555,140 @@ function createMcpRequestHandler({ invokeTool }) {
   };
 }
 
-async function ensureDaemonRunning(cfg, timeoutMs = 20_000) {
-  const existing = await probeHealthyDaemon(cfg._daemonFile, 1200);
-  if (existing) return existing;
+export async function ensureDaemonRunning(cfg, timeoutMs = 20_000) {
+  const managed = isManagedConfig(cfg);
+  if (managed) {
+    assertManagedDaemonConfig(cfg);
+    const existing = await probeLiveDaemon(cfg._daemonFile, 1200, { cfg });
+    if (existing) return existing;
+    const foreign = await probeLiveDaemon(cfg._daemonFile, 1200);
+    if (foreign) {
+      const err = createHttpError(
+        409,
+        'daemon_binding_mismatch',
+        'Existing live daemon does not match configured libraryBinding',
+      );
+      err.managed = true;
+      throw err;
+    }
+  } else {
+    const existing = await probeHealthyDaemon(cfg._daemonFile, 1200, {
+      cfg,
+      allowVersionRestart: true,
+    });
+    if (existing) return existing;
+  }
 
   const daemonScript = path.resolve(__dirname, 'daemon.mjs');
+  const childEnv = {
+    ...process.env,
+    ...(cfg?._configPath ? { AGY_PRIME_MEMORY_CONFIG: cfg._configPath } : {}),
+  };
+  let childExited = false;
+  let childExitCode = null;
   const child = spawn(process.execPath, [daemonScript], {
     detached: true,
     stdio: 'ignore',
     windowsHide: true,
-    env: { ...process.env },
+    env: childEnv,
   });
+  const onChildExit = (code) => {
+    childExited = true;
+    childExitCode = code;
+  };
+  child.once('exit', onChildExit);
   child.unref();
 
-  const ready = await waitForHealthyDaemon(cfg._daemonFile, timeoutMs);
-  if (!ready) {
-    throw new Error(
-      `Timed out waiting for Prime Memory daemon to become ready (${cfg._daemonFile})`,
-    );
+  const deadline = Date.now() + timeoutMs;
+  try {
+    while (Date.now() < deadline) {
+      const remaining = Math.max(200, Math.min(1500, deadline - Date.now()));
+      const ready = await probeLiveDaemon(cfg._daemonFile, remaining, { cfg });
+      if (ready) return ready;
+      if (childExited) {
+        const finalCheck = await probeLiveDaemon(cfg._daemonFile, 500, { cfg });
+        if (finalCheck) return finalCheck;
+        if (managed) {
+          const foreign = await probeLiveDaemon(cfg._daemonFile, 500);
+          if (foreign) {
+            const err = createHttpError(
+              409,
+              'daemon_binding_mismatch',
+              'Live daemon does not match configured libraryBinding',
+            );
+            err.managed = true;
+            throw err;
+          }
+        }
+        if (childExitCode !== 0) {
+          const err = createHttpError(
+            503,
+            'daemon_startup_failed',
+            `Prime Memory daemon exited with code ${childExitCode}`,
+          );
+          if (managed) err.managed = true;
+          throw err;
+        }
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 150));
+    }
+  } finally {
+    child.off('exit', onChildExit);
   }
-  return ready;
+
+  const err = createHttpError(
+    504,
+    'daemon_ready_timeout',
+    managed
+      ? 'Timed out waiting for managed Prime Memory daemon to become ready'
+      : `Timed out waiting for Prime Memory daemon to become ready (${cfg._daemonFile})`,
+  );
+  if (managed) err.managed = true;
+  throw err;
 }
 
 async function runStdioProxyMode(cfg, { initialDaemon = null } = {}) {
-  let cachedDaemon = initialDaemon;
-  let ensurePromise = initialDaemon ? null : ensureDaemonRunning(cfg).then((d) => {
-    cachedDaemon = d;
-    ensurePromise = null;
-    return d;
-  });
+  const managed = isManagedConfig(cfg);
+  const expectedBinding = managed ? normalizeExpectedBinding(cfg) : null;
+  const expectedMemoryDir = getExpectedMemoryDir(cfg);
+  let cachedDaemon =
+    initialDaemon &&
+    (!managed ||
+      matchesExpectedDaemon(initialDaemon, initialDaemon.health, {
+        managed,
+        expectedBinding,
+        expectedMemoryDir,
+      }))
+      ? initialDaemon
+      : null;
+  let ensurePromise = cachedDaemon
+    ? null
+    : ensureDaemonRunning(cfg).then((d) => {
+        cachedDaemon = d;
+        ensurePromise = null;
+        return d;
+      });
   // Attach no-op catch so an early stdin EOF before daemon ready doesn't emit unhandledRejection
   ensurePromise?.catch(() => {});
 
   const getDaemon = async (forceRefresh = false) => {
-    if (!forceRefresh && cachedDaemon) return cachedDaemon;
+    if (!forceRefresh && cachedDaemon) {
+      if (managed) {
+        const cur = readDaemonDescriptor(cfg._daemonFile);
+        const stillCurrent =
+          cur &&
+          cur.pid === cachedDaemon.pid &&
+          cur.port === cachedDaemon.port &&
+          cur.token === cachedDaemon.token &&
+          cur.library_id === expectedBinding.library_id &&
+          cur.generation === expectedBinding.generation;
+        if (!stillCurrent) {
+          cachedDaemon = null;
+        }
+      }
+      if (cachedDaemon) return cachedDaemon;
+    }
     if (!ensurePromise) {
       ensurePromise = ensureDaemonRunning(cfg)
         .then((d) => {
@@ -1321,6 +1705,9 @@ async function runStdioProxyMode(cfg, { initialDaemon = null } = {}) {
   };
 
   const callDaemonToolOnce = async (daemon, name, args) => {
+    if (!isLoopbackHost(daemon.host)) {
+      throw new Error('Refusing non-loopback daemon host');
+    }
     const host = formatHostForUrl(daemon.host || '127.0.0.1');
     const resp = await fetch(`http://${host}:${daemon.port}/api/v1/tool`, {
       method: 'POST',
@@ -1328,6 +1715,7 @@ async function runStdioProxyMode(cfg, { initialDaemon = null } = {}) {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${daemon.token}`,
       },
+      redirect: 'error',
       body: JSON.stringify({ name, args }),
     });
     if (resp.status === 401) {
@@ -1412,15 +1800,28 @@ async function runStdioProxyMode(cfg, { initialDaemon = null } = {}) {
   });
 }
 
-export async function startDaemonEngineServer({ cfg = loadPluginConfig(), httpOnly = false, onCleanup = null } = {}) {
+export async function startDaemonEngineServer({
+  cfg = loadPluginConfig(),
+  httpOnly = false,
+  onCleanup = null,
+  installCrashHandlers = false,
+} = {}) {
+  const managed = isManagedConfig(cfg);
+  const managedInfo = managed ? assertManagedDaemonConfig(cfg) : null;
+  const expectedBinding = managedInfo?.binding || null;
   const token = crypto.randomBytes(24).toString('hex');
   const localProxyToken = crypto.randomBytes(24).toString('hex');
+  const native = cfg.kernel === 'independent';
+  if (!native) await import('./esm-shim-register.mjs');
+  const { PrimeMemoryEngine } = await import(native ? './core-engine.mjs' : './engine.mjs');
   const engine = new PrimeMemoryEngine(cfg);
   const listenHost = normalizeListenHost(cfg.daemon?.host, engine.logger);
   const startedAt = Date.now();
   const codeVersion = getCodeVersion();
 
   let boundPort = 0;
+  let publishedDescriptor = false;
+  let publishedHostDescriptor = false;
   let writeDaemonState = () => {};
   let requestShutdown = null;
 
@@ -1457,12 +1858,55 @@ export async function startDaemonEngineServer({ cfg = loadPluginConfig(), httpOn
         return sendJson(res, 200, completion);
       }
 
+      if (native && !verifyBearerToken(auth, token) && auth.startsWith('Bearer ')) {
+        if (!engine.store?.db) return sendJson(res, 503, { ok: false, error: 'daemon_not_ready' });
+        const grant = engine.store.authorize(auth.slice(7));
+        const context = grant.rights.includes('context') && grant.rights.includes('read') &&
+          engine.pluginConfig.mode !== 'off' && engine.pluginConfig.recall.enabled;
+        if (req.method === 'GET' && ['/api/v1/self-check', '/health'].includes(url.pathname)) {
+          return sendJson(res, 200, { ok: true, ready: engine.ready, pid: process.pid, ...engine.store.identity(),
+            source_id: grant.source, grant_id: grant.grant_id, capabilities,
+            ...(context?{visible_count:contextCount(engine.store)}:{}),
+            rights: context?grant.rights:grant.rights.filter(r=>r!=='context') });
+        }
+        if (req.method !== 'POST') return sendJson(res, 403, { error: 'forbidden_route' });
+        const body = await readJsonBody(req, EXTERNAL_API_MAX_BYTES);
+        if (url.pathname === '/api/v2/context' && (!context ||
+            engine.pluginConfig.mode === 'off' || !engine.pluginConfig.recall.enabled)) {
+          return sendJson(res,403,{ error:'context_not_authorized' });
+        }
+        const [code, result] = hostRequest(engine.store, grant, url.pathname, body);
+        return sendJson(res, code, result);
+      }
       if (!verifyBearerToken(auth, token)) {
         return sendJson(res, 401, { error: 'unauthorized' });
       }
+      if (native && (/^\/api\/v2\//.test(url.pathname) || url.pathname.startsWith('/api/v1/memory/'))) {
+        return sendJson(res, 403, { error: 'source_grant_required' });
+      }
 
       if (req.method === 'GET' && (url.pathname === '/health' || url.pathname === '/api/v1/self-check')) {
-        return sendJson(res, 200, { ...engine.getSelfCheck(), codeVersion });
+        if (!engine.ready || (native && !engine.store?.db)) {
+          return sendJson(res, 200, {
+            ok: true,
+            ready: false,
+            pid: process.pid,
+            kernel: cfg.kernel,
+            dshMemoryDir: engine.dataDir || cfg.dshMemoryDir || '',
+            memoryDir: engine.dataDir || cfg.memoryDir || cfg.dshMemoryDir || '',
+            codeVersion,
+            ...(managed ? { managed: true } : {}),
+          });
+        }
+        const sc = engine.getSelfCheck();
+        return sendJson(res, 200, {
+          ...sc,
+          pid: process.pid,
+          ready: Boolean(sc.ready),
+          memoryDir: sc.memoryDir || engine.dataDir || cfg.memoryDir || cfg.dshMemoryDir || '',
+          codeVersion,
+          ...(managed ? { managed: true } : {}),
+        });
       }
 
       if (req.method === 'POST' && url.pathname === '/api/v1/shutdown') {
@@ -1520,6 +1964,16 @@ export async function startDaemonEngineServer({ cfg = loadPluginConfig(), httpOn
             return sendJson(res, 400, { ok: false, error: 'workspace_mismatch', isError: true });
           }
           args.workspacePath = hostWorkspace || toolWorkspace;
+        }
+        if (engine.pluginConfig.kernel === 'independent' &&
+            ['session_search','session_read','app_session_search','app_session_read'].includes(name)) {
+          const host = workspaceOf(body);
+          const scope = workspaceOf(args);
+          const filter = args.source === 'jarvis2' ? workspaceOf({ workspacePath: args.workspace }) : '';
+          if (new Set([host, scope, filter].filter(Boolean)).size > 1) {
+            return sendJson(res, 400, { ok: false, error: 'workspace_mismatch', isError: true });
+          }
+          if (host || scope || filter) args.workspacePath = host || scope || filter;
         }
         if (name === 'app_session_read' && body.workspacePath) {
           args.readbackPath = body.workspacePath;
@@ -1606,21 +2060,24 @@ export async function startDaemonEngineServer({ cfg = loadPluginConfig(), httpOn
           return sendJson(res, 200, {});
         }
         sendJson(res, 200, {});
-        setImmediate(() => {
-          engine
-            .ingestTranscript({
+        setImmediate(async () => {
+          try {
+            await engine.ingestTranscript({
               ...body,
               conversationId: body?.conversationId,
               transcriptPath: body?.transcriptPath,
               force: false,
-            })
-            .catch((err) => engine.logger.warn(`[agy-prime-memory] async ingest failed: ${err.message}`));
+            });
+          } catch {
+            engine.logger.warn('[agy-prime-memory] transcript ingestion failed');
+          }
         });
         return;
       }
 
       return sendJson(res, 404, { error: 'not_found' });
     } catch (err) {
+      if (native && err?.code?.startsWith('ERR_SQLITE')) return sendJson(res, 503, { ok: false, error: 'storage_unavailable' });
       const status = Number.isInteger(err?.statusCode) ? err.statusCode : 500;
       const safeMessage = redactLogText(err?.message || 'Internal error');
       if (status >= 500) {
@@ -1650,49 +2107,25 @@ export async function startDaemonEngineServer({ cfg = loadPluginConfig(), httpOn
     }
   });
 
-  await new Promise((resolve, reject) => {
-    httpServer.once('error', reject);
-    httpServer.listen(cfg.daemon.port || 0, listenHost, resolve);
-  });
-
-  const addr = httpServer.address();
-  const port = typeof addr === 'object' && addr ? addr.port : 0;
-  boundPort = port;
-  const localProxyBaseUrl = `http://${formatHostForUrl(listenHost)}:${port}/v1`;
-
-  writeDaemonState = () => {
-    const sc = engine.getSelfCheck();
-    atomicWriteTextSync(
-      cfg._daemonFile,
-      `${JSON.stringify(
-        {
-          port,
-          host: listenHost,
-          token,
-          pid: process.pid,
-          ready: Boolean(engine.ready),
-          codeVersion,
-          configPath: sc.configPath,
-          dshMemoryDir: sc.dshMemoryDir,
-          soulDataDir: sc.soulDataDir,
-          excludedWorkspaces: sc.excludedWorkspaces,
-          startedAt,
-        },
-        null,
-        2,
-      )}\n`,
-      { mode: 0o600 },
-    );
-  };
-
   const cleanupDaemonState = () => {
-    try {
-      if (fs.existsSync(cfg._daemonFile)) {
-        const cur = JSON.parse(fs.readFileSync(cfg._daemonFile, 'utf8'));
-        if (cur.pid === process.pid) fs.unlinkSync(cfg._daemonFile);
+    if (native && publishedHostDescriptor) {
+      const endpoint = path.join(engine.dataDir, 'prime-host.json');
+      try {
+        const old = JSON.parse(fs.readFileSync(endpoint, 'utf8'));
+        if (old.pid === process.pid && old.port === boundPort) fs.unlinkSync(endpoint);
+      } catch { /* No descriptor was published. */ }
+    }
+    if (publishedDescriptor) {
+      try {
+        if (fs.existsSync(cfg._daemonFile)) {
+          const cur = JSON.parse(fs.readFileSync(cfg._daemonFile, 'utf8'));
+          if (cur.pid === process.pid && cur.port === boundPort && cur.token === token) {
+            fs.unlinkSync(cfg._daemonFile);
+          }
+        }
+      } catch {
+        // ignore
       }
-    } catch {
-      // ignore
     }
     try {
       onCleanup?.();
@@ -1701,10 +2134,120 @@ export async function startDaemonEngineServer({ cfg = loadPluginConfig(), httpOn
     }
   };
 
+  let crashing = false;
+  const onProcessExit = () => {
+    cleanupDaemonState();
+    try {
+      if (native) engine.store?.close?.();
+    } catch {
+      // ignore
+    }
+  };
+  const onFatalCrash = (kind, err) => {
+    if (crashing) return;
+    crashing = true;
+    cleanupDaemonState();
+    try {
+      if (native) engine.store?.close?.();
+    } catch {
+      // ignore
+    }
+    if (managed) {
+      process.stderr.write(`${formatRedactedCrashSummary(kind, err)}\n`);
+    } else {
+      const safeMsg = redactLogText(err?.message || String(err || 'unknown error'));
+      process.stderr.write(`[agy-prime-memory] Daemon fatal ${kind}: ${safeMsg}\n`);
+    }
+    process.exit(1);
+  };
+  const onUncaughtException = (err) => onFatalCrash('uncaughtException', err);
+  const onUnhandledRejection = (reason) => onFatalCrash('unhandledRejection', reason);
+
+  const signals = process.platform === 'win32' ? ['SIGINT', 'SIGTERM', 'SIGBREAK'] : ['SIGINT', 'SIGTERM'];
+  const removeLifecycleListeners = () => {
+    if (requestShutdown) {
+      for (const signal of signals) process.off(signal, requestShutdown);
+    }
+    process.off('exit', onProcessExit);
+    if (installCrashHandlers) {
+      process.off('uncaughtException', onUncaughtException);
+      process.off('unhandledRejection', onUnhandledRejection);
+    }
+  };
+
+  process.on('exit', onProcessExit);
+  if (installCrashHandlers) {
+    process.on('uncaughtException', onUncaughtException);
+    process.on('unhandledRejection', onUnhandledRejection);
+  }
+
+  let port = 0;
   try {
+    await new Promise((resolve, reject) => {
+      httpServer.once('error', reject);
+      httpServer.listen(cfg.daemon.port || 0, listenHost, resolve);
+    });
+
+    const addr = httpServer.address();
+    port = typeof addr === 'object' && addr ? addr.port : 0;
+    boundPort = port;
+    const localProxyBaseUrl = `http://${formatHostForUrl(listenHost)}:${port}/v1`;
+
+    writeDaemonState = () => {
+      const sc = engine.getSelfCheck();
+      if (native) {
+        publishedHostDescriptor = true;
+        atomicWriteTextSync(
+          path.join(engine.dataDir, 'prime-host.json'),
+          JSON.stringify({ ...engine.store.identity(), ready: engine.ready, port, host: listenHost, pid: process.pid }),
+          { mode: 0o600 },
+        );
+      }
+      publishedDescriptor = true;
+      atomicWriteTextSync(
+        cfg._daemonFile,
+        `${JSON.stringify(
+          {
+            port,
+            host: listenHost,
+            token,
+            pid: process.pid,
+            ready: Boolean(engine.ready),
+            codeVersion,
+            ...(native ? engine.store.identity() : {}),
+            configPath: sc.configPath,
+            dshMemoryDir: sc.dshMemoryDir,
+            soulDataDir: sc.soulDataDir,
+            excludedWorkspaces: sc.excludedWorkspaces,
+            startedAt,
+          },
+          null,
+          2,
+        )}\n`,
+        { mode: 0o600 },
+      );
+    };
+
     await engine.init({ localProxyBaseUrl, localProxyToken });
+    if (expectedBinding) {
+      const actual = engine.store?.identity?.();
+      if (
+        !actual ||
+        actual.library_id !== expectedBinding.library_id ||
+        actual.generation !== expectedBinding.generation
+      ) {
+        const err = createHttpError(
+          409,
+          'library_binding_mismatch',
+          'Opened library identity does not match configured libraryBinding',
+        );
+        err.managed = true;
+        throw err;
+      }
+    }
     writeDaemonState();
   } catch (err) {
+    removeLifecycleListeners();
     cleanupDaemonState();
     try {
       httpServer.close();
@@ -1723,11 +2266,10 @@ export async function startDaemonEngineServer({ cfg = loadPluginConfig(), httpOn
   });
 
   let shuttingDown = false;
-  const signals = process.platform === 'win32' ? ['SIGINT', 'SIGTERM', 'SIGBREAK'] : ['SIGINT', 'SIGTERM'];
   const shutdown = async ({ exitProcess = true } = {}) => {
     if (shuttingDown) return;
     shuttingDown = true;
-    for (const signal of signals) process.off(signal, requestShutdown);
+    removeLifecycleListeners();
     cleanupDaemonState();
     try {
       httpServer.close();
@@ -1765,17 +2307,48 @@ export async function startDaemonEngineServer({ cfg = loadPluginConfig(), httpOn
   return { httpServer, engine, port, host: listenHost, token, shutdown };
 }
 
-export function handleFatalStartupError(err) {
+function detectManagedFromConfigFile() {
+  try {
+    const cfgPath = resolveConfigPath();
+    if (!cfgPath || !fs.existsSync(cfgPath)) return false;
+    const raw = JSON.parse(fs.readFileSync(cfgPath, 'utf8').replace(/^\uFEFF/, ''));
+    return Boolean(
+      raw &&
+        typeof raw === 'object' &&
+        !Array.isArray(raw) &&
+        raw.libraryBinding !== undefined &&
+        raw.libraryBinding !== null,
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function handleFatalStartupError(err, opts = {}) {
+  let managed = Boolean(opts?.managed || err?.managed);
+  if (!managed) {
+    try {
+      managed = isManagedConfig(loadPluginConfig());
+    } catch {
+      managed = detectManagedFromConfigFile();
+    }
+  }
+  if (managed) {
+    process.stderr.write(`${formatRedactedCrashSummary('startup_error', err)}\n`);
+    process.exit(1);
+  }
   if (err?.code === 'ENGINE_PACKAGE_MISSING' || /dsh-prime-memory/i.test(String(err?.message || ''))) {
     process.stderr.write(
       `[agy-prime-memory] Startup failed: core engine package (dsh-prime-memory) is missing or incomplete.\n` +
-        `[agy-prime-memory] Details: ${err?.message || err}\n` +
+        `[agy-prime-memory] Details: ${redactLogText(err?.message || err)}\n` +
         `[agy-prime-memory] Fix:\n` +
         `  1. Run \`npm install\` or \`node ./scripts/setup.mjs --target=data\` in the plugin directory; or\n` +
         `  2. Set \`dshPrimeMemoryPkg\` in config.json to a valid dsh-prime-memory installation path.\n`,
     );
   } else {
-    process.stderr.write(`[agy-prime-memory] Fatal startup error: ${err?.stack || err?.message || err}\n`);
+    process.stderr.write(
+      `[agy-prime-memory] Fatal startup error: ${redactLogText(err?.stack || err?.message || err)}\n`,
+    );
   }
   process.exit(1);
 }
@@ -1788,6 +2361,7 @@ function readLockPid(lockFile) {
     if (!raw) return null;
     if (/^\d+$/.test(raw)) return Number.parseInt(raw, 10);
     const parsed = JSON.parse(raw);
+    if (predatesBoot(parsed?.startedAt)) return 0;
     return Number.isInteger(parsed?.pid) ? parsed.pid : null;
   } catch {
     return null;
@@ -1834,9 +2408,32 @@ function releaseOwnedLock(lockFile) {
   }
 }
 
+async function probeExistingForStartup(cfg) {
+  if (isManagedConfig(cfg)) {
+    const live = await probeLiveDaemon(cfg._daemonFile, 1200, { cfg });
+    if (live) return live;
+    const foreign = await probeLiveDaemon(cfg._daemonFile, 1200);
+    if (foreign) {
+      const err = createHttpError(
+        409,
+        'daemon_binding_mismatch',
+        'Existing live daemon does not match configured libraryBinding',
+      );
+      err.managed = true;
+      throw err;
+    }
+    return null;
+  }
+  return probeHealthyDaemon(cfg._daemonFile, 1200, { cfg, allowVersionRestart: true });
+}
+
 async function acquireStandaloneLock(cfg, lockFile) {
-  fs.mkdirSync(path.dirname(lockFile), { recursive: true });
-  const existing = await probeHealthyDaemon(cfg._daemonFile, 1200);
+  if (isManagedConfig(cfg)) {
+    assertManagedDaemonConfig(cfg);
+  } else {
+    fs.mkdirSync(path.dirname(lockFile), { recursive: true });
+  }
+  const existing = await probeExistingForStartup(cfg);
   if (existing) {
     return { acquired: false, existingDaemon: existing };
   }
@@ -1890,14 +2487,14 @@ async function acquireStandaloneLock(cfg, lockFile) {
           } catch {
             // ignore
           }
-          const healthyAfterClean = await probeHealthyDaemon(cfg._daemonFile, 1200);
+          const healthyAfterClean = await probeExistingForStartup(cfg);
           if (healthyAfterClean) {
             return { acquired: false, existingDaemon: healthyAfterClean };
           }
           acquired = tryAcquireLockOnce(lockFile);
         }
       } else if (alreadyGone) {
-        const healthyAfterGone = await probeHealthyDaemon(cfg._daemonFile, 1200);
+        const healthyAfterGone = await probeExistingForStartup(cfg);
         if (healthyAfterGone) {
           return { acquired: false, existingDaemon: healthyAfterGone };
         }
@@ -1910,7 +2507,7 @@ async function acquireStandaloneLock(cfg, lockFile) {
     return { acquired: true, existingDaemon: null };
   }
 
-  const readyDaemon = await waitForHealthyDaemon(cfg._daemonFile, 5_000);
+  const readyDaemon = await waitForHealthyDaemon(cfg._daemonFile, 5_000, { cfg });
   return { acquired: false, existingDaemon: readyDaemon };
 }
 
@@ -1920,6 +2517,9 @@ export async function runServerMain() {
   }
 
   const cfg = loadPluginConfig();
+  if (isManagedConfig(cfg)) {
+    assertManagedDaemonConfig(cfg);
+  }
   const httpOnly = process.argv.includes('--http-only');
   const forceStandalone = process.env.AGY_PRIME_MEMORY_STANDALONE === '1';
   const forceProxy =
@@ -1946,6 +2546,7 @@ export async function runServerMain() {
         cfg,
         httpOnly: false,
         onCleanup: () => releaseOwnedLock(lockFile),
+        installCrashHandlers: true,
       });
     } catch (bootErr) {
       releaseOwnedLock(lockFile);
@@ -1953,7 +2554,7 @@ export async function runServerMain() {
     }
   }
 
-  await startDaemonEngineServer({ cfg, httpOnly });
+  await startDaemonEngineServer({ cfg, httpOnly, installCrashHandlers: true });
 }
 
 function isDirectEntry() {

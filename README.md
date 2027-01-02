@@ -6,7 +6,7 @@
 
 **Google Antigravity 的 L0–L3 分层长期记忆插件 + 跨会话全文检索 + 角色卡系统 + 交互式 MCP App 工作台**
 
-支持**纯 Antigravity 零配置独立开箱运行**（无需安装 DSH），并可**自动兼容共享既有 `~/.dsh/memory` 记忆库**；基于 SQLite WAL + FTS5 与可选本地/远程向量，实现自动召回、后台蒸馏、跨会话检索与可视化管理。
+新库使用 Prime Memory 自己的 SQLite 内核。项目约定离线生效，归档与学习分别控制，宿主可以核实每次保存或撤回的结果。
 
 <p>
   <img src="https://img.shields.io/badge/Version-0.3.0-0f172a?style=flat-square" alt="Version 0.3.0" />
@@ -20,19 +20,32 @@
 
 [架构与接入指南](architecture.md) 面向准备接入新宿主或继续开发的维护者，包含进程与数据流图、项目约定的生命周期、可重复的 HTTP 示例和回归测试入口。
 
----
+[独立内核设计](docs/independent-core.md) 与[切换验收](docs/independent-core-acceptance.md#正式切换记录) 说明已运行的主库、隔离个人库、双宿主与回退边界。其他安装的旧库仍需显式迁移。
 
-## 运行模式（独立开箱 / 共享兼容）
-
-插件启动时自动探测本地环境，无需手动填写路径即可运行：
-
-1. **纯 Antigravity 零配置独立模式（无需安装 DSH）**：
-   - 未检测到既有 `~/.dsh/memory` 时，自动在 Antigravity 插件持久化目录（优先读取环境变量 `PLUGIN_DATA`，默认 `~/.gemini/antigravity/plugin_data/prime-memory/memory`）初始化完整的 SQLite WAL + FTS5 分层记忆库。
-   - 首次启动会自动将运行时依赖（`dsh-prime-memory` 与 `@deepseek-ai/cordis`）静默安装到 `$PLUGIN_DATA/runtime/`（也可手动执行 `node ./scripts/setup.mjs --target=data` 预装），开箱即可使用全部记忆、跨会话检索、灵魂人设与 MCP App 工作台能力。
-2. **自动兼容共享模式（检测到既有 DSH 记忆库）**：
-   - 若本机已存在 `~/.dsh/memory`（或通过 `DSH_HOME` / `config.json` 指定），自动原地挂载复用既有 `memory.db`、L2 场景文档、L3 双域画像与本地向量模型，实现双端记忆互通。
+**下一版项目记忆正在设计中。** [PM 与 Jarvis 2.0 的协议](docs/project-memory.md) 区分项目知识、会话历史和个人记忆。Jarvis 维护项目文档的方案尚未启用。另见[宿主交接单](docs/jarvis-2-handoff.md)和[八项复核](docs/project-memory-review.md)。
 
 ---
+
+## 新库快速开始
+
+使用 Node.js 22.16 或更高版本。新库默认在 `PLUGIN_DATA/memory` 中创建 `prime.sqlite`，不会扫描 DSH 目录或自动安装上游包。可在 [config.example.json](config.example.json) 中查看独立配置。首次试跑请按[运行手册](docs/native.md)创建隔离目录。
+
+```sh
+node scripts/setup.mjs
+npm run test:core
+node src/boot.mjs --http-only
+```
+
+通过 MCP 接入时用 [mcp_config.json](mcp_config.json) 和 [hooks.json](hooks.json)。对话中说“以后用 pnpm”即可建立项目约定，“这次用 npm”只影响当前轮次，“取消默认包管理器”撤回原约定。无需打开工作台逐条审批。后台模型默认关闭，明确启用后只处理获准消息。
+
+- [独立内核运行手册](docs/native.md) 包含配置、接入、授权、备份、搬迁和恢复示例。
+- `npm run pack:core -- <new-directory>` 将独立运行文件导出到一个新目录。发行目录不带旧引擎、旧安装器、依赖包或个人数据。
+- `npm run test:core` 只依赖 Node.js。完整仓库的 `npm test` 还会运行需要旧运行时的兼容测试。改动工作台后用 `npm ci` 和 `npm run build:ui` 更新内置页面。
+- 新内核默认使用 SQLite 全文检索，支持可选本地特征和远程向量。Jarvis 2.0 个人记忆与 SecondBrain 可按独立授权接入。旧库导入和跨格式回退只在新目录执行，详见[第二阶段联调](docs/native.md#第二阶段联调)。已有宿主保持原绑定。
+
+## 旧库兼容说明
+
+以下章节只介绍完整源码仓库中的 **legacy 适配器**。原配置显式绑定 `dshMemoryDir` 或 `dshPrimeMemoryPkg`、或默认插件库中已经存在 `memory.db` 时，继续使用旧引擎。原先只靠自动发现 DSH 目录的用户需明确指定 `kernel` 为 `legacy` 并填写原路径。缺少运行时可在该配置下执行 `node scripts/setup.mjs --target=data`。独立发行目录不提供此适配器。不要把独立内核指向旧库，或把旧客户端直接切换到新库。
 
 ## 核心能力
 
@@ -98,68 +111,6 @@
 
 ---
 
-## 环境要求
-
-- **Google Antigravity**（支持插件 Hooks 与 MCP App，桌面端 `v2.34+`）
-- **Node.js >= 22.16.0**（使用 Node 内置 `node:sqlite`）
-- 若使用 `agy-cli` 蒸馏后端，需本机已安装并登录 `agy` CLI（或切换 `distill.backend` 为 `direct` / 关闭蒸馏）
-
----
-
-## 安装方式
-
-### 方式 A：通过 AGY Market 一键安装（推荐）
-
-在 Antigravity 中打开 **AGY Market** 侧边栏，点击顶栏 **「链接添加」**，粘贴本仓库地址：
-
-```text
-https://github.com/Smilucifer/agy-prime-memory
-```
-
-安装完成后即可直接重启 Antigravity 使用（仓库已包含预构建的单文件 `dist/app.html`，无需重新构建 UI）：**首次启动插件会自动静默将运行时依赖安装到 `$PLUGIN_DATA/runtime/`**（零手动命令开箱即用，升级插件不会丢失依赖）。
-
-如需提前预装或在网络受限环境下手动排查，也可在插件根目录（AGY Market 常见安装目录为 `~/.gemini/config/plugins/smilucifer--agy-prime-memory` 或对应插件目录）执行初始化脚本：
-
-```bash
-# 将运行时依赖安装到持久化数据目录（升级插件不丢依赖，与首启自动补装位置一致）：
-node ./scripts/setup.mjs --target=data
-# 或安装到插件根目录：
-node ./scripts/setup.mjs
-# 也可直接执行
-npm install
-```
-
-> 在插件根目录执行 `node ./scripts/setup.mjs --target=data` 时，脚本会自动按当前插件目录名对齐 `PLUGIN_DATA`（例如 `~/.gemini/antigravity/plugin_data/smilucifer--agy-prime-memory/runtime`），确保与 Antigravity 宿主运行时解析的数据目录保持一致。
-
-### 方式 B：手动克隆到插件目录
-
-克隆后直接重启 Antigravity 即可在首次启动时自动静默将运行时依赖安装到 `$PLUGIN_DATA/runtime/`；也可在克隆后按需执行 `node ./scripts/setup.mjs --target=data`（或 `node scripts/setup.mjs`）提前预装：
-
-**Windows (PowerShell)**：
-```powershell
-git clone https://github.com/Smilucifer/agy-prime-memory.git "$env:USERPROFILE\.gemini\config\plugins\prime-memory"
-# 可选：提前预装运行态依赖（不执行也会在首次启动插件时自动安装到 $PLUGIN_DATA/runtime/）
-cd "$env:USERPROFILE\.gemini\config\plugins\prime-memory"
-node ./scripts/setup.mjs --target=data
-```
-
-**macOS / Linux**：
-```bash
-git clone https://github.com/Smilucifer/agy-prime-memory.git ~/.gemini/config/plugins/prime-memory
-# 可选：提前预装运行态依赖（不执行也会在首次启动插件时自动安装到 $PLUGIN_DATA/runtime/）
-cd ~/.gemini/config/plugins/prime-memory
-node ./scripts/setup.mjs --target=data
-```
-
-> **无 DSH 时的数据持久化位置**：当本机未安装 DSH 时，记忆数据库（`memory.db`）、场景与画像文件及跨会话索引默认持久化在 Antigravity 分配的 `PLUGIN_DATA` 目录（回退为 `~/.gemini/antigravity/plugin_data/prime-memory/`），插件升级或重装代码目录不会丢失历史记忆。
-
-按需复制模板配置并自定义（可选，零配置也能直接启动）：
-```bash
-cp config.example.json config.json
-```
-
----
-
 ## 模型可见 MCP 工具（11 个）
 
 | 工具名 | 作用说明 |
@@ -184,8 +135,8 @@ cp config.example.json config.json
 
 本地守护进程（仅监听 `127.0.0.1` 随机端口，凭据位于记忆目录下的 `agy-prime-memory-daemon.json`）提供受控的单向外部记忆同步接口，便于外部本机工具或同步桥接服务将结构化事实安全写入 L1 记忆库：
 
-- `POST /api/v1/memory/upsert`：基于 `(source_id, external_key)` 幂等创建、更新或恢复外部来源的 L1 记忆记录；
-- `POST /api/v1/memory/retire`：按 `(source_id, external_key)` 软删退场对应来源的外部记录（不同 `source_id` 之间严格隔离，不可跨源修改）。
+- `POST /api/v1/memory/upsert` 按 `(source_id, external_key)` 定位一条 L1 记录。重复写入可以更新版本，也可以恢复已撤回的记录。回执不明时请勿盲目重发。
+- `POST /api/v1/memory/retire` 按相同标识软删除并核对记录来源。现有 `noop` 回执无法单独证明撤回成功。无法核实时应在宿主保持停用并保留操作记录。
 
 安全边界：
 - 严格校验本地 `Host` 白名单与 `Authorization: Bearer <token>`（常时间比对）；
@@ -200,7 +151,7 @@ cp config.example.json config.json
 2. 持久化数据目录 `$PLUGIN_DATA/config.json`（默认回退 `~/.gemini/antigravity/plugin_data/prime-memory/config.json`）
 3. 插件根目录 `$PLUGIN_ROOT/config.json`（在 AGY Market 独立 `PLUGIN_DATA` 隔离实例中，若 `$PLUGIN_ROOT/config.json` 已存在同样会被优先命中，但不会穿透到宿主全局 `~/.gemini/config/plugins/prime-memory/config.json`）
 4. `~/.gemini/config/plugins/prime-memory/config.json`
-5. `~/.dsh/agy-prime-memory.json`
+
 
 工作台「设置与日志」保存落盘规则：
 - 若当前命中的 `config.json` 已存在且可写，保存会直接写回原文件；
@@ -224,8 +175,7 @@ cp config.example.json config.json
 | 环境变量 | 作用说明 |
 | :--- | :--- |
 | `AGY_PRIME_MEMORY_CONFIG` | 显式指定 `config.json` 绝对路径（最高优先级） |
-| `AGY_PRIME_MEMORY_AUTO_SETUP` | 设为 `0` 时禁用首启自动安装运行态依赖（默认首次启动自动静默安装到 `$PLUGIN_DATA/runtime/`） |
-| `PLUGIN_DATA` | Antigravity 宿主传入的插件持久化数据目录，无 DSH 时存放独立记忆库、首启自动安装的 `runtime/` 依赖目录、工作台保存的 `config.json` 与跨会话索引 |
+| `PLUGIN_DATA` | Antigravity 宿主传入的插件持久化数据目录，默认存放独立库和配置。旧适配器可在这里手动安装运行时 |
 | `PLUGIN_ROOT` | Antigravity 宿主传入的插件代码根目录，用于解析 `$PLUGIN_ROOT/config.json` 与插件内依赖 |
 | `DSH_HOME` | 自定义既有 DSH 根目录（默认 `~/.dsh`），用于共享模式路径解析 |
 | `PRIME_MEMORY_BYPASS` | 设为 `1` 时跳过全部 Hook 注入并以极简旁路模式运行 MCP（防蒸馏递归） |
@@ -238,6 +188,9 @@ cp config.example.json config.json
 ```text
 agy-prime-memory/
 ├── architecture.md              # 架构设计、宿主接入、交付恢复与扩展指南
+├── docs/independent-core.md     # 独立内核目标、兼容与迁移验收计划
+├── docs/native.md               # 独立库部署、授权与恢复
+├── docs/independent-core-acceptance.md  # 八项故障场景和对抗式评审记录
 ├── plugin.json                  # Antigravity 原生插件清单
 ├── agy-market.json              # AGY Market 伴随扩展清单（分类、标签与升级保留路径）
 ├── mcp_config.json              # MCP Server 启动配置（通过 ${PLUGIN_ROOT}/src/boot.mjs）
@@ -247,11 +200,16 @@ agy-prime-memory/
 ├── config.example.json          # 脱敏配置模板
 ├── dist/app.html                # 预构建单文件 MCP App 前端
 ├── scripts/
-│   ├── setup.mjs                # 独立运行依赖初始化脚本
+│   ├── setup.mjs                # 独立运行环境检查与旧适配器安装入口
 │   └── build-ui.mjs             # 单文件 UI 构建脚本
 ├── src/
-│   ├── boot.mjs                 # 跨平台 ESM Shim + 首启依赖自动补装 + MCP Server 生产启动入口
-│   ├── runtime-setup.mjs        # 运行态依赖首启自动补装与 setup 共享模块
+│   ├── boot.mjs                 # MCP Server 启动入口
+│   ├── core-engine.mjs          # 独立引擎与本机工具
+│   ├── core-store.mjs           # 库身份、授权、事务、修订和汇总
+│   ├── core-learning.mjs        # 对话许可、用户意图和模型证据
+│   ├── core-api.mjs             # 宿主接口和条件写入
+│   ├── core-recovery.mjs        # 备份、恢复、克隆和搬迁
+│   ├── runtime-setup.mjs        # 旧版手动安装与适配器回归工具
 │   ├── esm-shim.mjs             # 跨平台 ESM 模块解析垫片（兼容 dsh-prime-memory 依赖）
 │   ├── esm-shim-register.mjs    # Node module.register 启动注册入口
 │   ├── server.mjs               # MCP stdio Server + 本地 Hook/API HTTP Daemon
@@ -295,7 +253,7 @@ npm run build:ui
 
 # 1. 核心 MCP + boot.mjs + Hook 生命周期隔离验证
 npm test
-# 等价命令：node --import ./src/esm-shim-register.mjs ./test/verify.mjs
+# 包含独立内核测试和旧适配器基本回归
 
 # 2. MCP App 资源、工作台工具、热重载与向量状态隔离验证
 npm run test:app

@@ -1350,8 +1350,8 @@ function renderRecordsTab() {
                         <span class="record-id">${fmtTime(item.updatedAt)} · ${esc(item.id)}</span>
                         ${
                           r.subtab === 'active'
-                            ? `<button class="btn sm danger" data-action="retire-one" data-id="${esc(item.id)}">退场</button>`
-                            : `<button class="btn sm primary" data-action="restore-one" data-id="${esc(item.id)}">一键恢复</button>`
+                            ? `<button class="btn sm danger" data-action="retire-one" data-revision="${esc(item.revision || '')}" data-id="${esc(item.id)}">退场</button>`
+                            : `<button class="btn sm primary" data-action="restore-one" data-revision="${esc(item.revision || '')}" data-id="${esc(item.id)}">一键恢复</button>`
                         }
                       </div>
                     </div>
@@ -2181,8 +2181,8 @@ function renderModal() {
                   <button class="btn" data-action="copy-record-detail">复制正文</button>
                   ${
                     rec.retired
-                      ? `<button class="btn primary" data-action="modal-restore-one" data-id="${esc(rec.id)}">一键恢复</button>`
-                      : `<button class="btn danger" data-action="modal-retire-one" data-id="${esc(rec.id)}">移入回收站</button>`
+                      ? `<button class="btn primary" data-action="modal-restore-one" data-revision="${esc(rec.revision || '')}" data-id="${esc(rec.id)}">一键恢复</button>`
+                      : `<button class="btn danger" data-action="modal-retire-one" data-revision="${esc(rec.revision || '')}" data-id="${esc(rec.id)}">移入回收站</button>`
                   }
                   <button class="btn" data-action="close-modal">关闭</button>
                 </div>`
@@ -2814,7 +2814,7 @@ document.addEventListener('click', async (ev) => {
     }
   } else if (action === 'modal-retire-one') {
     try {
-      await callServer('app_retire_records', { ids: [el.dataset.id] });
+      await callServer('app_retire_records', { ids: [el.dataset.id], expected_revision: el.dataset.revision || undefined });
       state.modal = null;
       renderModalSlot();
       showToast('已移入退场回收站');
@@ -2824,7 +2824,7 @@ document.addEventListener('click', async (ev) => {
     }
   } else if (action === 'modal-restore-one') {
     try {
-      await callServer('app_restore_records', { ids: [el.dataset.id] });
+      await callServer('app_restore_records', { ids: [el.dataset.id], expected_revision: el.dataset.revision || undefined });
       state.modal = null;
       renderModalSlot();
       showToast('已恢复至活跃记忆库并重建检索索引');
@@ -2920,7 +2920,7 @@ document.addEventListener('click', async (ev) => {
   } else if (action === 'retire-one') {
     ev.stopPropagation();
     try {
-      await callServer('app_retire_records', { ids: [el.dataset.id] });
+      await callServer('app_retire_records', { ids: [el.dataset.id], expected_revision: el.dataset.revision || undefined });
       showToast('已移入退场回收站');
       await loadRecords();
     } catch (err) {
@@ -2929,7 +2929,7 @@ document.addEventListener('click', async (ev) => {
   } else if (action === 'restore-one') {
     ev.stopPropagation();
     try {
-      await callServer('app_restore_records', { ids: [el.dataset.id] });
+      await callServer('app_restore_records', { ids: [el.dataset.id], expected_revision: el.dataset.revision || undefined });
       showToast('已恢复至活跃记忆库并重建检索索引');
       await loadRecords();
     } catch (err) {

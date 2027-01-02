@@ -5,6 +5,13 @@ import { fileURLToPath } from 'node:url';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
+// A numeric PID can be reassigned at boot. Keep a margin for clock rounding;
+// unversioned locks still require the normal live-process and health checks.
+export function predatesBoot(startedAt) {
+  return Number.isFinite(startedAt) && startedAt > 0 &&
+    startedAt < Date.now() - os.uptime() * 1000 - 30_000;
+}
+
 export function expandHome(raw) {
   if (typeof raw !== 'string') return '';
   const s = raw.trim();
@@ -135,8 +142,12 @@ export function isExcludedWorkspacePath(candidatePath, excludedWorkspaces) {
 }
 
 function isSamePath(a, b) {
-  const normA = path.resolve(a);
-  const normB = path.resolve(b);
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const trimmedA = a.trim();
+  const trimmedB = b.trim();
+  if (!trimmedA || !trimmedB) return false;
+  const normA = path.resolve(trimmedA);
+  const normB = path.resolve(trimmedB);
   return process.platform === 'win32'
     ? normA.toLowerCase() === normB.toLowerCase()
     : normA === normB;
@@ -174,6 +185,10 @@ export function resolvePluginDataDir() {
 }
 
 export function resolveDefaultMemoryDir() {
+  return path.join(resolvePluginDataDir(), 'memory');
+}
+
+function resolveLegacyMemoryDir() {
   const dshMemDir = path.join(resolveDshHome(), 'memory');
   if (
     fs.existsSync(path.join(dshMemDir, 'memory.db')) ||
@@ -236,6 +251,7 @@ export const DEFAULT_CONFIG = {
   },
   distill: {
     enabled: true,
+    modelEnabled: false,
     backend: 'agy-cli', // 'agy-cli' | 'direct'
     minMessages: 4,
     idleSeconds: 180,
@@ -348,32 +364,211 @@ export function resolveConfigPath() {
   );
   if (fs.existsSync(pluginCfg)) return pluginCfg;
 
-  const legacyCfg = path.join(resolveDshHome(), 'agy-prime-memory.json');
-  if (fs.existsSync(legacyCfg)) return legacyCfg;
-
   return dataCfg;
 }
 
+function configError(code, message) {
+  const err = new Error(message || code);
+  err.code = code;
+  return err;
+}
+
+export function normalizeLibraryBinding(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw configError('invalid_library_binding', 'libraryBinding must be an object with library_id and generation');
+  }
+  const keys = Object.keys(raw);
+  if (keys.length !== 2 || !Object.hasOwn(raw, 'library_id') || !Object.hasOwn(raw, 'generation')) {
+    throw configError('invalid_library_binding', 'libraryBinding must contain only library_id and generation');
+  }
+  const check = (value, field) => {
+    if (
+      typeof value !== 'string' ||
+      !value.length ||
+      value.length > 256 ||
+      value !== value.trim() ||
+      /[\x00-\x1f\x7f]/.test(value)
+    ) {
+      throw configError('invalid_library_binding', `Invalid libraryBinding.${field}`);
+    }
+    return value;
+  };
+  return Object.freeze({
+    library_id: check(raw.library_id, 'library_id'),
+    generation: check(raw.generation, 'generation'),
+  });
+}
+
+// A host may refer to the external primary config. Keep path and identity
+// pinned even when the host launches before the login supervisor.
+function linkedPrimary(file, host) {
+  const binding = normalizeLibraryBinding(host.libraryBinding);
+  const rawDir = host.memoryDir;
+  if (
+    host.kernel !== 'independent' ||
+    typeof rawDir !== 'string' ||
+    !rawDir.trim() ||
+    !path.isAbsolute(rawDir.trim()) ||
+    typeof host.managedConfig !== 'string' ||
+    !host.managedConfig.trim()
+  ) {
+    throw configError('invalid_managed_config');
+  }
+  const dir = path.resolve(rawDir.trim());
+  const baseDir = path.basename(dir);
+  const isPrimaryBase = process.platform === 'win32'
+    ? baseDir.toLowerCase() === 'primary'
+    : baseDir === 'primary';
+  if (!isPrimaryBase) {
+    throw configError('invalid_managed_config');
+  }
+  const expected = path.join(path.dirname(dir), 'primary.json');
+  if (!isSamePath(host.managedConfig, expected) || isSamePath(file, expected)) {
+    throw configError('invalid_managed_config');
+  }
+  let expectedStat;
+  try {
+    expectedStat = fs.lstatSync(expected);
+  } catch {
+    throw configError('invalid_managed_config');
+  }
+  if (!expectedStat.isFile()) {
+    throw configError('invalid_managed_config');
+  }
+  let config;
+  try {
+    config = JSON.parse(fs.readFileSync(expected, 'utf8').replace(/^\uFEFF/, ''));
+  } catch {
+    throw configError('invalid_managed_config');
+  }
+  if (
+    !config ||
+    typeof config !== 'object' ||
+    Array.isArray(config) ||
+    config.kernel !== 'independent' ||
+    typeof config.memoryDir !== 'string' ||
+    !config.memoryDir.trim() ||
+    !path.isAbsolute(config.memoryDir.trim()) ||
+    !isSamePath(config.memoryDir, dir) ||
+    config.libraryBinding?.library_id !== binding.library_id ||
+    config.libraryBinding?.generation !== binding.generation ||
+    Object.hasOwn(config, 'managedConfig')
+  ) {
+    throw configError('managed_config_mismatch');
+  }
+  return { config, expected };
+}
+
 export function loadPluginConfig() {
-  const cfgPath = resolveConfigPath();
+  const explicitCfg = process.env.AGY_PRIME_MEMORY_CONFIG?.trim();
+  let cfgPath = resolveConfigPath();
+  const dataDir = resolvePluginDataDir();
+  const defaultDataCfg = path.join(dataDir, 'config.json');
+  const cfgExists = fs.existsSync(cfgPath);
+  if (explicitCfg && !cfgExists && !isSamePath(cfgPath, defaultDataCfg)) {
+    throw configError('missing_explicit_config', 'Explicit AGY_PRIME_MEMORY_CONFIG file does not exist');
+  }
   let userCfg = {};
   try {
-    if (fs.existsSync(cfgPath)) {
+    if (cfgExists) {
       userCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8').replace(/^\uFEFF/, ''));
     }
   } catch (err) {
-    process.stderr.write(`[agy-prime-memory] Failed to parse config ${cfgPath}: ${err.message}\n`);
+    throw new Error('Cannot read library binding. Check config.json', { cause: err });
+  }
+  if (!userCfg || typeof userCfg !== 'object' || Array.isArray(userCfg)) throw Error('Invalid library config');
+
+  // AGY may replace/remove its default config during an uninstall or upgrade.
+  // A previously installed Windows pair must not revert to fresh provisioning.
+  if (process.platform === 'win32' && process.env.LOCALAPPDATA) {
+    const host = path.join(os.homedir(), '.gemini', 'config', 'plugins', 'prime-memory', 'config.json');
+    const fallback = path.join(os.homedir(), '.gemini', 'antigravity', 'plugin_data', 'prime-memory', 'config.json');
+    if (isSamePath(cfgPath, host) || isSamePath(cfgPath, fallback)) {
+      const installed = path.join(process.env.LOCALAPPDATA, 'PrimeMemory');
+      const primary = path.join(installed, 'primary.json');
+      if ((fs.existsSync(primary) || fs.existsSync(path.join(installed, 'identities.json'))) &&
+          !isSamePath(userCfg.managedConfig, primary)) throw configError('managed_config_mismatch');
+    }
+  }
+  const linkedHost = Object.hasOwn(userCfg, 'managedConfig');
+  if (linkedHost) {
+    const linked = linkedPrimary(cfgPath, userCfg);
+    userCfg = linked.config;
+    cfgPath = linked.expected;
+  }
+  // An installed pair keeps pins separate from its editable role configs.
+  const parent = path.dirname(cfgPath);
+  const baseName = path.basename(cfgPath);
+  const roleMatch = process.platform === 'win32'
+    ? /^(primary|personal)\.json$/i.exec(baseName)
+    : /^(primary|personal)\.json$/.exec(baseName);
+  const role = roleMatch ? roleMatch[1].toLowerCase() : '';
+  const pins = path.join(parent, 'identities.json');
+  const managedRole = role && (linkedHost || Object.hasOwn(userCfg, 'libraryBinding') ||
+    fs.existsSync(pins) || fs.existsSync(path.join(parent, 'paused')));
+  if (managedRole) {
+    let parsedPins;
+    try {
+      if (!fs.lstatSync(pins).isFile()) throw configError('invalid_managed_config');
+      parsedPins = JSON.parse(fs.readFileSync(pins, 'utf8').replace(/^\uFEFF/, ''));
+    } catch {
+      throw configError('invalid_managed_config');
+    }
+    if (!parsedPins || typeof parsedPins !== 'object' || Array.isArray(parsedPins)) {
+      throw configError('invalid_managed_config');
+    }
+    const expected = normalizeLibraryBinding(parsedPins[role]);
+    const actual = normalizeLibraryBinding(userCfg.libraryBinding);
+    if (
+      actual.library_id !== expected.library_id ||
+      actual.generation !== expected.generation ||
+      typeof userCfg.memoryDir !== 'string' ||
+      !userCfg.memoryDir.trim() ||
+      !path.isAbsolute(userCfg.memoryDir.trim()) ||
+      !isSamePath(userCfg.memoryDir, path.join(parent, role))
+    ) {
+      throw configError('managed_config_mismatch');
+    }
+    if (fs.existsSync(path.join(parent, 'paused'))) throw configError('managed_library_paused');
+  }
+  const hasBinding = Object.hasOwn(userCfg, 'libraryBinding');
+  let libraryBinding;
+  if (hasBinding) {
+    libraryBinding = normalizeLibraryBinding(userCfg.libraryBinding);
+    if (userCfg.kernel !== undefined && userCfg.kernel !== 'independent') {
+      throw configError('invalid_library_binding', 'libraryBinding requires independent kernel');
+    }
+    if (
+      typeof userCfg.memoryDir !== 'string' ||
+      !userCfg.memoryDir.trim() ||
+      /[\x00-\x1f\x7f]/.test(userCfg.memoryDir)
+    ) {
+      throw configError('invalid_library_binding', 'libraryBinding requires explicit memoryDir');
+    }
   }
 
-  const merged = deepMerge(DEFAULT_CONFIG, userCfg);
-  const dataDir = resolvePluginDataDir();
+  const merged = deepMerge(structuredClone(DEFAULT_CONFIG), userCfg);
 
-  const rawMemDir = typeof merged.dshMemoryDir === 'string' ? merged.dshMemoryDir.trim() : '';
-  merged.dshMemoryDir = rawMemDir ? path.resolve(expandHome(rawMemDir)) : resolveDefaultMemoryDir();
+  // Existing hosts explicitly bound to a legacy directory stay on their
+  // adapter. A clean install never probes other products' home directories.
+  const legacyBinding = !userCfg.memoryDir && (userCfg.dshMemoryDir || userCfg.dshPrimeMemoryPkg ||
+    fs.existsSync(path.join(resolveDefaultMemoryDir(), 'memory.db')));
+  merged.kernel = userCfg.kernel ?? (legacyBinding ? 'legacy' : 'independent');
+  if (!['independent','legacy'].includes(merged.kernel)) throw Error('Unsupported kernel');
+  const native = merged.kernel === 'independent';
+  if (hasBinding && !native) {
+    throw configError('invalid_library_binding', 'libraryBinding requires independent kernel');
+  }
+  if (!native && !fs.existsSync(path.join(REPO_ROOT, 'src', 'engine.mjs'))) {
+    throw Error('Legacy library requires the compatibility distribution. Use a separate directory for the independent kernel.');
+  }
+  const rawMemDir = native ? merged.memoryDir ?? merged.dshMemoryDir : merged.dshMemoryDir;
+  merged.dshMemoryDir = rawMemDir?.trim() ? path.resolve(expandHome(rawMemDir))
+    : native ? resolveDefaultMemoryDir() : resolveLegacyMemoryDir();
 
   const rawPkgDir =
     typeof merged.dshPrimeMemoryPkg === 'string' ? merged.dshPrimeMemoryPkg.trim() : '';
-  merged.dshPrimeMemoryPkg = rawPkgDir
+  merged.dshPrimeMemoryPkg = native ? '' : rawPkgDir
     ? path.resolve(expandHome(rawPkgDir))
     : resolveDefaultPkgDir();
 
@@ -402,5 +597,14 @@ export function loadPluginConfig() {
     ? path.resolve(expandHome(rawSessionDb))
     : path.join(dataDir, 'sessions-index.db');
 
+  if (native) {
+    merged.memoryDir = merged.dshMemoryDir;
+    merged._sessionIndexDb = path.join(merged.memoryDir, 'prime.sqlite');
+    merged._soulDataDir = path.join(merged.memoryDir, 'souls');
+    merged.sessions.includeDsh = false;
+  }
+  if (hasBinding) {
+    merged.libraryBinding = libraryBinding;
+  }
   return merged;
 }

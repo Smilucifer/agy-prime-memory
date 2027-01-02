@@ -7,6 +7,14 @@ souls/
 *.db-wal
 *.db-shm
 *.db-journal
+*.sqlite
+*.sqlite-*
+*.grant.json
+prime-host.json
+jarvis-rebind.json
+migration.json
+native-checkpoint/
+snapshot.json
 *.tmp*
 *.lock
 .env

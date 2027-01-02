@@ -3,7 +3,7 @@
   "displayName": "Prime Memory",
   "version": "0.3.0",
   "license": "MIT",
-  "description": "L0-L3 tiered long-term memory plugin for Google Antigravity — runs standalone out of the box (SQLite WAL + FTS5 + optional local/remote vector embeddings) and automatically shares an existing dsh-prime-memory store, with automatic lifecycle hooks, cross-session search, character persona cards (Soul), and an interactive MCP App workbench.",
+  "description": "Long-term memory for Antigravity. Independent local SQLite libraries, project decisions, scoped recall, session search and a built-in workbench.",
   "logo": "assets/logo.svg",
   "author": {
     "name": "Smilucifer",

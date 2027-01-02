@@ -590,6 +590,10 @@ export class SessionIndexManager {
         mode TEXT NOT NULL,
         force INTEGER NOT NULL DEFAULT 0
       );
+      CREATE TABLE IF NOT EXISTS pm_approved_reply (
+        turn_id INTEGER PRIMARY KEY REFERENCES turns(id) ON DELETE CASCADE,
+        parent_id INTEGER NOT NULL REFERENCES turns(id) ON DELETE CASCADE
+      );
       COMMIT;
     `);
   }
@@ -730,13 +734,20 @@ export class SessionIndexManager {
         const schedule = dispatch && this.db.prepare(
           'INSERT INTO pm_dispatch(turn_id, library, mode, force) VALUES (?, ?, ?, ?)',
         );
+        let parentId = null;
         for (const t of normalizedTurns) {
+          if (t.role === 'user') parentId = null;
           const res = ins.run(sid, t.turnIndex, t.role, t.content, t.timestamp);
           if (!res.changes) continue;
           insertedTurns++;
           earliest = Math.min(earliest, t.timestamp);
           latest = Math.max(latest, t.timestamp);
           if (schedule && !t.skipDistill) {
+            if (t.role === 'user') parentId = res.lastInsertRowid;
+            else {
+              if (!parentId) continue;
+              this.db.prepare('INSERT INTO pm_approved_reply VALUES (?,?)').run(res.lastInsertRowid, parentId);
+            }
             schedule.run(res.lastInsertRowid, dispatch.library, dispatch.mode, Number(dispatch.force));
             accepted.push(t);
           }

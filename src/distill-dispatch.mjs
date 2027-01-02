@@ -66,7 +66,8 @@ export class DistillDispatch {
         const queue = this.db.prepare(`
           SELECT t.session_id AS id, MIN(t.id) AS first_id
           FROM pm_dispatch d JOIN turns t ON t.id=d.turn_id
-          WHERE library=? GROUP BY t.session_id HAVING MIN(t.id)>? ORDER BY first_id LIMIT 32
+          WHERE library=? AND (t.role='user' OR EXISTS(SELECT 1 FROM pm_approved_reply a WHERE a.turn_id=t.id))
+          GROUP BY t.session_id HAVING MIN(t.id)>? ORDER BY first_id LIMIT 32
         `).all(this.library, this.scanAfter);
         const continuing = this.scanAfter !== 0;
         this.scanAfter = queue.length === 32 ? queue.at(-1).first_id : 0;
@@ -99,7 +100,9 @@ export class DistillDispatch {
       SELECT d.turn_id, d.mode, d.force, t.turn_index AS turnIndex, t.role, t.timestamp, t.content,
              s.workspace_path, s.source, s.is_excluded
         FROM pm_dispatch d JOIN turns t ON t.id=d.turn_id JOIN sessions s ON s.session_id=t.session_id
-       WHERE d.library=? AND t.session_id=? ORDER BY t.turn_index, t.id LIMIT 64
+       WHERE d.library=? AND t.session_id=?
+         AND (t.role='user' OR EXISTS(SELECT 1 FROM pm_approved_reply a WHERE a.turn_id=t.id))
+       ORDER BY t.turn_index, t.id LIMIT 64
     `).all(this.library, id);
     if (!rows.length) return 0;
     const first = rows[0];
