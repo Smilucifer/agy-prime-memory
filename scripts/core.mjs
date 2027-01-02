@@ -16,7 +16,7 @@ function run() {
   }
   if (command === 'restore') return restore(dir, target, read(arg), read(tail));
   if (!fs.existsSync(path.join(dir,'prime.sqlite'))) fail('library_not_found');
-  const db = new CoreStore(dir, { maintenance: true });
+  const db = new CoreStore(dir, { maintenance: true, projectBackup:['status','snapshot','grant','revoke'].includes(command) });
   try {
     if (db.meta('directory') !== resolveRealPathForMatch(dir)) fail('library_requires_rebind');
     if (command === 'status') {

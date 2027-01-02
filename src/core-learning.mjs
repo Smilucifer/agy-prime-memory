@@ -1,5 +1,5 @@
 import { clean, digest, fail, identifier, uid } from './core-store.mjs';
-import { decisionText, distillPlan, projectDecision, skipMemory, topicKey } from './decisions.mjs';
+import { decisionText, distillPlan, projectDecision, refusesArchive, skipMemory, topicKey } from './decisions.mjs';
 import { workspaceOf } from './memory-policy.mjs';
 import { extractCleanUserText, stripInjectedBlocks } from './transcript-parser.mjs';
 
@@ -108,11 +108,16 @@ export function ingest(engine, payload) {
   const db = engine.store;
   const ws = workspaceOf(payload);
   if (!ws && payload.workspaceScope !== 'none') fail('workspace_required', 400);
-  if (engine.excluded(payload) || payload.retain === false || payload.archive_allowed === false ||
-      payload.turns?.some?.(t => t?.retain === false || t?.archive_allowed === false)) {
-    return { ok: true, skipped: true, indexedTurns: 0, queuedForDistill: 0 };
+  const excluded = engine.excluded(payload);
+  if (excluded || payload.retain === false || payload.archive_allowed === false ||
+      payload.turns?.some?.(t => t?.retain === false || t?.archive_allowed === false ||
+        (t?.role === 'user' && refusesArchive(t.content)))) {
+    return { ok: true, skipped: true, terminal: true, discard_payload: true,
+      reason: excluded ? 'excluded_workspace' : 'not_retained', indexedTurns: 0, queuedForDistill: 0 };
   }
   const source = identifier(payload.source || 'jarvis').toLowerCase();
+  if (!ws && source==='jarvis2' && db.meta('project_checkpoint')) fail('workspace_required',400);
+  if (source === 'jarvis2-project') fail('project_grant_required',403);
   const session = identifier(payload.sessionId, 'session');
   const sid = digest(JSON.stringify([source, session]));
   const turns = messages(payload);
@@ -134,6 +139,9 @@ export function ingest(engine, payload) {
       const duplicate = db.one('SELECT * FROM turns WHERE id=?', id);
       if (duplicate) {
         if (duplicate.fingerprint !== fingerprint) {
+          // A changed delivery flag cannot revoke evidence. Withdrawal is a separate command.
+          if (duplicate.fingerprint === digest(JSON.stringify([content,parent,interaction,!denied])))
+            fail('immutable_turn_permission');
           restrict(db, sid, duplicate.parent);
           restrict(db, sid, parent);
         }

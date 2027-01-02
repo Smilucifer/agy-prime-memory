@@ -3,6 +3,11 @@
 // with a named subject, never free-form text as a permanent instruction.
 const veto = /不要记住|不要记录|不用记住|别记下来|别记住|不要存入记忆|不许记住|不要写入记忆|\b(?:do not|don['’]t|never) (?:remember|memorize|save (?:this|it)(?: to memory)?)\b/i;
 const edit = /^(?:请|帮我)?(?:把|将)?[^，。？！\n]{0,25}(?:文字|标题|文案|按钮|颜色|文件名|名称|变量名|字号|背景色|文本|图标|标签)\s*(?:改为|改成|换成|改用)/;
+// Explicit no-archive instructions apply to the entire interaction. A plain
+// "do not remember" is a learning veto and remains distinct from retention.
+export function refusesArchive(text) {
+  return typeof text==='string' && /(?:不要|不许|别|禁止|不允许)(?:保存|留存|存储|归档|记录)(?:这|本|该|我|任何)?(?:段|轮|次|个)?(?:的)?(?:对话|聊天|会话|消息|问答|谈话|内容)|\b(?:do not|don['’]t|never) (?:save|archive|retain|store|record) (?:this |the )?(?:chat|conversation|message|exchange)\b/i.test(text);
+}
 export function skipMemory(text) {
   return veto.test(text) || edit.test(text.trim());
 }

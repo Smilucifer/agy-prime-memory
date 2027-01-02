@@ -22,7 +22,7 @@
 
 [独立内核设计](docs/independent-core.md) 与[切换验收](docs/independent-core-acceptance.md#正式切换记录) 说明已运行的主库、隔离个人库、双宿主与回退边界。其他安装的旧库仍需显式迁移。
 
-**下一版项目记忆正在设计中。** [PM 与 Jarvis 2.0 的协议](docs/project-memory.md) 区分项目知识、会话历史和个人记忆。Jarvis 维护项目文档的方案尚未启用。另见[宿主交接单](docs/jarvis-2-handoff.md)和[八项复核](docs/project-memory-review.md)。
+**项目记忆 PM-J1 第一阶段只允许在专门新建的实验库登记项目。** [独立库接入说明](docs/project-wire.md)列出离线登记、授权、回执和双向移交。使用 `init-lab` 创建实验库。普通库、正式主库和个人库均拒绝登记，保留格式 1。 [PM 与 Jarvis 2.0 的协议](docs/project-memory.md) 区分项目知识、会话历史和个人记忆。Jarvis 维护项目文档的方案尚未启用。另见[宿主交接单](docs/jarvis-2-handoff.md)和[八项复核](docs/project-memory-review.md)。
 
 ---
 

@@ -2,6 +2,16 @@
 
 适用于已完成迁移并激活的独立主库和个人库。两库分别服务项目记忆和个人记忆。宿主使用自己的授权，保活程序不替宿主授权。首次试跑请先看[独立内核运行手册](native.md)。
 
+## 第一阶段兼容性
+
+PM-J1 只允许[独立实验库](project-wire.md)登记。保活程序和托管启动入口继续要求格式 1，同时拒绝实验标记和 J1 登记状态。不得用实验库替换主库、个人库或它们的身份清单。
+
+在源码根目录运行 `npm run test:operations` 可使用临时资料验证隔离和双库保活。要验证真实跨版本回退，请把可信的旧版源码解压到独立目录，设置 `PM_TEST_PREVIOUS` 指向包含 `src` 和 `scripts` 的旧版根目录，再运行以下命令。另一个用例验证旧版普通和维护入口均拒绝格式 2 且不修改数据。当前基线是 `c4c0e67`。不设置变量时，三次启动均使用当前版本，仅验证格式兼容。不要将变量指向数据库或用户配置。
+
+```powershell
+node --test --test-name-pattern="format 1 pair|only fresh explicit labs" test/verify-supervisor.mjs test/verify-project-isolation.mjs
+```
+
 ## 数据归属
 
 正式目录由用户账户管理。Windows 默认使用 `%LOCALAPPDATA%\PrimeMemory`。将这个目录与插件安装目录、插件缓存、源码、同步盘和备份目录分开。AGY 可以独立清理或卸载插件。限制目录访问权限，备份也要保护，因为授权和对话含有私密数据。

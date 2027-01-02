@@ -652,14 +652,16 @@ function readDbIdentityWithHandle(db, spec) {
   }
   const rows = db
     .prepare(
-      "SELECT name, value FROM meta WHERE name IN ('format', 'library_id', 'generation', 'directory', 'state')",
+      "SELECT name, value FROM meta WHERE name IN ('format', 'library_id', 'generation', 'directory', 'state', 'project_lab', 'project_checkpoint')",
     )
     .all();
   const meta = Object.create(null);
   for (const row of rows) {
     if (row && typeof row.name === 'string') meta[row.name] = row.value;
   }
-  if (meta.format !== 'prime-independent') {
+  if (meta.format !== 'prime-independent' || Object.hasOwn(meta, 'project_lab') ||
+      Object.hasOwn(meta, 'project_checkpoint') ||
+      db.prepare("SELECT 1 FROM sqlite_master WHERE name='j1_scopes'").get()) {
     return { ok: false, reason: 'unknown_library_format' };
   }
   if (meta.state !== 'open') {

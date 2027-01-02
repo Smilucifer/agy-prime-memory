@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { assertLabLocation } from './project-lab.mjs';
 import { CoreStore, digest, fail, uid } from './core-store.mjs';
 
 const file = dir => path.join(dir, 'prime.sqlite');
@@ -20,8 +21,10 @@ function copy(db, dir) {
 
 export function snapshot(db, dir) {
   db.assertOpen();
+  if (db.meta('project_lab') || db.meta('project_checkpoint')) assertLabLocation(dir);
   copy(db,dir);
-  const saved = new CoreStore(dir, { maintenance: true });
+  if (db.meta('project_checkpoint')) fs.copyFileSync(db.checkpoint,path.join(dir,'project-checkpoint.json'));
+  const saved = new CoreStore(dir, { maintenance: true, projectBackup:true });
   try { saved.tx(() => saved.set('state','snapshot')); }
   finally { saved.close(); }
   const info = { ...db.identity(), ...position(db), sha256: digest(fs.readFileSync(file(dir))) };
@@ -32,6 +35,7 @@ export function snapshot(db, dir) {
 // Keep the proof on separate trusted media. Only the frozen original can
 // establish the final position. An asynchronous export alone is insufficient.
 export function freeze(db) {
+  if (db.meta('project_checkpoint')) fail('project_recovery_requires_host');
   if (db.meta('state') === 'open') db.tx(() => db.set('state','frozen'));
   if (db.meta('state') !== 'frozen') fail('library_restricted');
   return { proof: { ...db.identity(), ...position(db), frozen: true },
@@ -67,6 +71,9 @@ function reset(db, state) {
 }
 
 export function restore(source, destination, proof, events) {
+  // Reject a J1 backup before creating a destination or copying the database.
+  if (fs.lstatSync(path.join(source, 'project-checkpoint.json'), { throwIfNoEntry: false }))
+    fail('project_recovery_requires_host');
   const info = JSON.parse(fs.readFileSync(manifest(source),'utf8'));
   empty(destination);
   fs.copyFileSync(file(source),file(destination),fs.constants.COPYFILE_EXCL);
@@ -101,6 +108,7 @@ export function restore(source, destination, proof, events) {
 }
 
 export function transfer(db, destination, mode) {
+  if (db.meta('project_checkpoint')) fail('project_recovery_requires_host');
   if (!['move','clone'].includes(mode)) fail('invalid_transfer');
   db.assertOpen();
   if (fs.existsSync(destination)) fail('target_exists');

@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { rotateProjectPolicy } from './project-registry.mjs';
 import { CoreStore, clean, digest, fail, identifier, uid } from './core-store.mjs';
 import { drain, explicitPreference, ingest, topicId } from './core-learning.mjs';
 import { capabilities } from './core-api.mjs';
@@ -72,24 +73,33 @@ export class PrimeMemoryEngine {
     }
   }
 
-  excluded(value) { return isExcludedWorkspacePath(value, this.pluginConfig.excludedWorkspaces); }
+  excluded(value) {
+    return isExcludedWorkspacePath(value, this.pluginConfig.excludedWorkspaces) || this.store.managed(value);
+  }
   applyPolicy() {
     const db = this.store;
     const cfg = this.pluginConfig;
     const policy = digest(JSON.stringify([cfg.excludedWorkspaces, cfg.mode, cfg.sessions.enabled,
       cfg.distill.enabled, cfg.distill.modelEnabled, cfg.distill.backend, cfg.distill.direct.baseURL]));
     const vectors = digest(JSON.stringify(vectorConfig(cfg)));
-    if (policy === db.meta('policy') && vectors === db.meta('vector_policy')) return;
+    const recall = String(cfg.recall.enabled);
+    const projectChanged = db.meta('project_checkpoint') && recall !== db.meta('project_recall');
+    if (policy === db.meta('policy') && vectors === db.meta('vector_policy') && !projectChanged) return;
     db.tx(() => {
       db.assertOpen();
       db.run('DELETE FROM pm_vectors');
       db.set('vector_policy',vectors);
-      if (policy === db.meta('policy')) return;
+      if (db.meta('project_checkpoint')) db.set('project_recall',recall);
+      if (policy === db.meta('policy')) {
+        if (projectChanged) rotateProjectPolicy(db);
+        return;
+      }
       db.set('policy', policy);
       db.set('epoch', uid());
       db.run('DELETE FROM jobs');
       for (const { workspace } of db.all('SELECT workspace FROM scopes')) db.invalidate(workspace);
       db.event({ kind: 'policy' });
+      rotateProjectPolicy(db);
     });
   }
 

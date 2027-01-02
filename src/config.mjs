@@ -87,7 +87,7 @@ export function resolveRealPathForMatch(raw) {
   return process.platform === 'win32' ? real.toLowerCase() : real;
 }
 
-function extractWorkspaceCandidates(input, out = []) {
+export function extractWorkspaceCandidates(input, out = []) {
   if (!input) return out;
   if (typeof input === 'string') {
     if (input.trim()) out.push(input);
@@ -459,7 +459,7 @@ function linkedPrimary(file, host) {
   return { config, expected };
 }
 
-export function loadPluginConfig() {
+export function loadPluginConfig({ requireProjectLabConfig = false } = {}) {
   const explicitCfg = process.env.AGY_PRIME_MEMORY_CONFIG?.trim();
   let cfgPath = resolveConfigPath();
   const dataDir = resolvePluginDataDir();
@@ -477,6 +477,14 @@ export function loadPluginConfig() {
     throw new Error('Cannot read library binding. Check config.json', { cause: err });
   }
   if (!userCfg || typeof userCfg !== 'object' || Array.isArray(userCfg)) throw Error('Invalid library config');
+
+  // Never infer an experimental store from plugin defaults or legacy settings.
+  if (requireProjectLabConfig && (!explicitCfg || !path.isAbsolute(explicitCfg) ||
+      userCfg.kernel !== 'independent' || typeof userCfg.memoryDir !== 'string' ||
+      !path.isAbsolute(userCfg.memoryDir) || Object.hasOwn(userCfg, 'managedConfig') ||
+      Object.hasOwn(userCfg, 'libraryBinding'))) {
+    throw configError('project_lab_required');
+  }
 
   // AGY may replace/remove its default config during an uninstall or upgrade.
   // A previously installed Windows pair must not revert to fresh provisioning.

@@ -10,6 +10,11 @@ souls/
 *.sqlite
 *.sqlite-*
 *.grant.json
+project-checkpoint.json
+host-trust.json
+host-private-key.pem
+high-water-response.json
+publish-receipt.json
 prime-host.json
 jarvis-rebind.json
 migration.json

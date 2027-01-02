@@ -14,6 +14,9 @@ import {
 } from './config.mjs';
 import { workspaceOf } from './memory-policy.mjs';
 import { atomicWriteTextSync } from './atomic-file.mjs';
+import { projectRequest, projectSelfCheck } from './project-api.mjs';
+import { authorizeProject } from './project-registry.mjs';
+import { parseProject } from './project-wire.mjs';
 import { hostRequest, capabilities, contextCount } from './core-api.mjs';
 import { invokeAgyCliCompletion } from './agy-llm-proxy.mjs';
 import { redactLogText } from './log-tail.mjs';
@@ -761,7 +764,7 @@ function verifyBearerToken(authHeader, expectedToken) {
   return crypto.timingSafeEqual(actualBuf, expectedBuf);
 }
 
-function readJsonBody(req, maxBytes = 2 * 1024 * 1024, timeoutMs = JSON_BODY_READ_TIMEOUT_MS) {
+function readJsonBody(req, maxBytes = 2 * 1024 * 1024, timeoutMs = JSON_BODY_READ_TIMEOUT_MS, strict = false) {
   return new Promise((resolve, reject) => {
     const contentLength = Number(req.headers['content-length']);
     if (Number.isFinite(contentLength) && contentLength > maxBytes) {
@@ -799,7 +802,8 @@ function readJsonBody(req, maxBytes = 2 * 1024 * 1024, timeoutMs = JSON_BODY_REA
     const onEnd = () => {
       if (settled) return;
       settled = true;
-      const raw = Buffer.concat(chunks).toString('utf8').trim();
+      const bytes = Buffer.concat(chunks);
+      const raw = bytes.toString('utf8').trim();
       cleanup();
       if (!raw) {
         resolve({});
@@ -807,7 +811,7 @@ function readJsonBody(req, maxBytes = 2 * 1024 * 1024, timeoutMs = JSON_BODY_REA
       }
       let parsed;
       try {
-        parsed = JSON.parse(raw);
+        parsed = strict ? parseProject(bytes) : JSON.parse(raw);
       } catch {
         reject(createHttpError(400, 'invalid_json', 'Malformed JSON body'));
         return;
@@ -1860,6 +1864,19 @@ export async function startDaemonEngineServer({
 
       if (native && !verifyBearerToken(auth, token) && auth.startsWith('Bearer ')) {
         if (!engine.store?.db) return sendJson(res, 503, { ok: false, error: 'daemon_not_ready' });
+        const project = authorizeProject(engine.store,auth.slice(7));
+        if (project) {
+          if (req.method==='GET' && url.pathname==='/api/v1/self-check')
+            return sendJson(res,200,projectSelfCheck(engine.store,project));
+          if (req.method!=='POST' || !url.pathname.startsWith('/api/v2/project/'))
+            return sendJson(res,403,{error:'forbidden_route'});
+          const body=await readJsonBody(req,EXTERNAL_API_MAX_BYTES,undefined,true);
+          return sendJson(res,200,projectRequest(engine,auth.slice(7),url.pathname,body));
+        }
+        if (url.pathname.startsWith('/api/v2/project/')) {
+          engine.store.authorize(auth.slice(7));
+          return sendJson(res,403,{error:'project_grant_required'});
+        }
         const grant = engine.store.authorize(auth.slice(7));
         const context = grant.rights.includes('context') && grant.rights.includes('read') &&
           engine.pluginConfig.mode !== 'off' && engine.pluginConfig.recall.enabled;
@@ -1875,6 +1892,8 @@ export async function startDaemonEngineServer({
             engine.pluginConfig.mode === 'off' || !engine.pluginConfig.recall.enabled)) {
           return sendJson(res,403,{ error:'context_not_authorized' });
         }
+        if (grant.grant_id!==engine.store.authorize(auth.slice(7)).grant_id)
+          return sendJson(res,401,{error:'unauthorized'});
         const [code, result] = hostRequest(engine.store, grant, url.pathname, body);
         return sendJson(res, code, result);
       }
@@ -1945,6 +1964,7 @@ export async function startDaemonEngineServer({
               ? body.arguments
               : {};
         if (
+          (native && engine.store.managed([args,body])) ||
           WORKSPACE_GUARDED_TOOLS.has(name) &&
           isExcludedWorkspacePath(
             [args, args?.workspace_path, body?.workspacePath, body?.cwd],
@@ -2006,7 +2026,7 @@ export async function startDaemonEngineServer({
         if (!hasWs && !explicitNone) {
           return sendJson(res, 400, { ok: false, error: 'workspace_required' });
         }
-        if (isExcludedWorkspacePath(body, engine.pluginConfig.excludedWorkspaces)) {
+        if (!native && isExcludedWorkspacePath(body, engine.pluginConfig.excludedWorkspaces)) {
           return sendJson(res, 200, { ok: true, skipped: true, reason: 'excluded_workspace' });
         }
         const result = await engine.ingestExternalTurns(body);
@@ -2035,7 +2055,7 @@ export async function startDaemonEngineServer({
 
       if (req.method === 'POST' && url.pathname === '/hook/session-start') {
         const body = await readJsonBody(req);
-        if (isExcludedWorkspacePath(body, engine.pluginConfig.excludedWorkspaces)) {
+        if (native ? engine.excluded(body) : isExcludedWorkspacePath(body, engine.pluginConfig.excludedWorkspaces)) {
           return sendJson(res, 200, {});
         }
         const result = await engine.handleSessionStart(body, commit => res.once('finish', commit));
@@ -2045,7 +2065,7 @@ export async function startDaemonEngineServer({
 
       if (req.method === 'POST' && url.pathname === '/hook/pre-invocation') {
         const body = await readJsonBody(req);
-        if (isExcludedWorkspacePath(body, engine.pluginConfig.excludedWorkspaces)) {
+        if (native ? engine.excluded(body) : isExcludedWorkspacePath(body, engine.pluginConfig.excludedWorkspaces)) {
           return sendJson(res, 200, {});
         }
         // A cancelled client must not consume a revision it never received.
@@ -2056,7 +2076,7 @@ export async function startDaemonEngineServer({
 
       if (req.method === 'POST' && url.pathname === '/hook/stop') {
         const body = await readJsonBody(req);
-        if (isExcludedWorkspacePath(body, engine.pluginConfig.excludedWorkspaces)) {
+        if (native ? engine.excluded(body) : isExcludedWorkspacePath(body, engine.pluginConfig.excludedWorkspaces)) {
           return sendJson(res, 200, {});
         }
         sendJson(res, 200, {});

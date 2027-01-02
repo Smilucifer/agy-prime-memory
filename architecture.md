@@ -9,7 +9,7 @@ Prime Memory 让用户在对话中建立、更正和取消项目约定。用户�
 | 改进记忆的判断、更新或召回 | [独立内核入口](#独立内核入口) · [学习资格和遗忘](docs/independent-core.md#学习资格与遗忘) |
 | 运维两库、检查就绪和保活 | [双库部署与故障恢复](docs/managed-libraries.md) |
 | 核对切换、回退和故障恢复 | [切换记录](docs/independent-core-acceptance.md#正式切换记录) · [回退步骤](docs/native.md#两个宿主怎样跟随回退包) |
-| 参与下一版项目记忆开发 | [项目记忆协议](docs/project-memory.md) · [Jarvis 2.0 交接单](docs/jarvis-2-handoff.md) · [对抗复核](docs/project-memory-review.md) |
+| 参与下一版项目记忆开发 | [项目记忆协议](docs/project-memory.md) · [离线联合恢复](docs/joint-recovery.md) · [Jarvis 2.0 交接单](docs/jarvis-2-handoff.md) · [对抗复核](docs/project-memory-review.md) |
 | 参与独立内核开发或规划旧库迁移 | [独立内核设计与迁移计划](docs/independent-core.md) |
 
 ## 独立内核入口
@@ -42,11 +42,15 @@ Prime Memory 让用户在对话中建立、更正和取消项目约定。用户�
 
 项目按本机资料授权。某次切换只启用三个仓库，其他可信仓库也可单独加入。项目记忆许可和工作树写权限分开。现有工作区采用真实路径，当前内核不会替 Jarvis 创建项目文件。
 
-**下一版 PM-J1 仍处在设计阶段。** Jarvis 统一精简页和工程页的工作空间，维护私有文档或明确获准的仓库 Markdown。PM 负责受权归档、个人记忆、原生项目知识、跨客户端归属和操作核实。一个范围只有一个当前知识来源。移交时同时切换写入、主动检索和调用前注入，防止旧约定重新出现。
+**PM-J1 第一阶段仅开放独立实验库，正式服务继续使用格式 1。** [实验库初始化](docs/project-wire.md)在全新目录中记录库标识、代次和真实路径。离线命令和内核都核验实验资格，登记事务会再检查一次。首次登记才升级至格式 2 并生成检查点。主库和个人库的启动与保活拒绝带实验标记的库，即使格式仍为 1。普通复制、迁移和单库回退不能取得实验资格。联合恢复在验证源库与新目标后，才为新代次重建实验标记。
 
+Jarvis 统一精简页和工程页的工作空间，维护私有文档或明确获准的仓库 Markdown。PM 负责受权归档、个人记忆、原生项目知识、跨客户端归属和操作核实。一个范围只有一个当前知识来源。移交时同时切换写入、主动检索和调用前注入，防止旧约定重新出现。
+
+- [独立库操作与报文](docs/project-wire.md)覆盖 PM 实际实现。离线登记和凭据轮换见 [project-registry](src/project-registry.mjs)，请求与回执见 [project-api](src/project-api.mjs)，移交与限制见 [project-transfer](src/project-transfer.mjs)。新范围使用同一 SQLite 中的独立历史、条目与操作表，旧 Hook、工具和派生任务通过真实路径检查排除受管范围。
+- [离线联合恢复协议](docs/joint-recovery.md)由 [project-recovery](src/project-recovery.mjs) 与 [project-recovery CLI](scripts/project-recovery.mjs) 实现。该流程冻结权威原库并核验独立当前受信任宿主证明、发布确认、范围身份、检查点与单次消耗的同目标围栏，决定前可中止，进入不可逆提交后仅允许向前恢复，恢复后清空全部旧授权并要求重新签发。宿主须独立核验私有文档版本与摘要、撤回历史、控制端、本机停写与队列状态。旧 v1 回退与单库 v2 恢复继续阻断。
 - [接口与状态转换](docs/project-memory.md) 规定现有 v1 项目链路和新协议的边界，包含请求、回执和断点恢复。
 - [Jarvis 会话交接](docs/jarvis-2-handoff.md) 按文件列出改造步骤和联调证据。
-- [复核与设计样例](docs/project-memory-review.md) 记录三项现有行为复现和八项设计验收。样例不连接正式库。
+- [复核与设计样例](docs/project-memory-review.md) 记录三项现有行为复现、八项设计验收以及 [rehearse-project-copy.mjs](test/rehearse-project-copy.mjs) 和 [rehearse-joint-copy.mjs](test/rehearse-joint-copy.mjs) 的本地隔离演练脱敏汇总。演练与样例均不连接正式库，不构成真实宿主认证。
 
 ## 旧适配器参考
 

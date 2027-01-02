@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -7,7 +7,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { after, test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const SUPERVISE_SCRIPT = path.join(REPO_ROOT, 'scripts', 'supervise.mjs');
@@ -116,9 +116,9 @@ function runCli(args, env, timeoutMs = 15_000) {
   });
 }
 
-function spawnSupervisor(root, env) {
-  const child = spawn(process.execPath, ['--no-warnings', SUPERVISE_SCRIPT, root], {
-    cwd: REPO_ROOT,
+function spawnSupervisor(root, env, repo = REPO_ROOT) {
+  const child = spawn(process.execPath, ['--no-warnings', path.join(repo, 'scripts', 'supervise.mjs'), root], {
+    cwd: repo,
     env,
     windowsHide: true,
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -222,7 +222,7 @@ async function waitForStatus(root, predicate, timeoutMs = 20_000) {
   );
 }
 
-function createRoleFixture(root, role, { createDb = true, migrationPhase = 'active', bindingOverride = null } = {}) {
+function createRoleFixture(root, role, { createDb = true, migrationPhase = 'active', bindingOverride = null, Store = CoreStore } = {}) {
   const roleDir = path.join(root, role);
   fs.mkdirSync(roleDir, { recursive: true });
   let identity = {
@@ -230,7 +230,7 @@ function createRoleFixture(root, role, { createDb = true, migrationPhase = 'acti
     generation: `synthetic-gen-${role}-00000000-0000-4000-8000-000000000002`,
   };
   if (createDb) {
-    const store = new CoreStore(roleDir);
+    const store = new Store(roleDir);
     identity = store.identity();
     store.close();
   }
@@ -1151,4 +1151,91 @@ test('a partial or misplaced activation manifest never spends a restart attempt'
     assert.equal(specs.primary.ok, false);
     assert.equal(specs.personal.ok, true);
   }
+});
+
+test('format 1 pair survives J1 CLI registration attempts before and after a full stop', async t => {
+  // Set PM_TEST_PREVIOUS to an extracted, trusted previous release to
+  // exercise old -> new -> old with real daemons, not just a fixture format.
+  const old = process.env.PM_TEST_PREVIOUS ? path.resolve(process.env.PM_TEST_PREVIOUS) : REPO_ROOT;
+  const { CoreStore: Store } = await import(pathToFileURL(path.join(old,'src','core-store.mjs')).href);
+  const f = createDualFixture(t, { primary: { Store }, personal: { Store } });
+  const credentials = {};
+  for (const role of ['primary','personal']) {
+    const db = new Store(f[role].roleDir, { libraryBinding: f[role].identity });
+    try { credentials[role] = db.grant(role === 'primary' ? 'secondbrain' : 'jarvis2-personal'); }
+    finally { db.close(); }
+  }
+  const plan = path.join(f.sandbox, 'plan.json');
+  const alias = path.join(f.sandbox, 'standalone.json');
+  const grant = path.join(f.sandbox, 'grant.json');
+  const work = path.join(f.sandbox, 'project');
+  fs.mkdirSync(work);
+  fs.writeFileSync(plan, JSON.stringify({
+    root: work, profile_id: 'test', workspace_id: 'sample', controller_id: 'desktop',
+    writers_stopped: true, legacy_reconciled: true, rights: ['read','archive','learn','restrict','transfer'],
+    permissions: { archive: true, learn: true, search: true, recall: true, history_read: true },
+  }));
+  const start = async (version = REPO_ROOT) => {
+    const sup = spawnSupervisor(f.root, f.env, version);
+    f.trackSupervisor(sup.child);
+    const s = await waitForStatus(f.root, s => s.ready && s.supervisorPid === sup.child.pid, 12_000);
+    for (const role of ['primary','personal']) {
+      assert.equal(s.roles[role].library_id, f[role].identity.library_id);
+      assert.equal(s.roles[role].generation, f[role].identity.generation);
+      f.trackPid(s.roles[role].pid);
+    }
+    return sup.child;
+  };
+  const refuse = (role, configPath) => {
+    const r = spawnSync(process.execPath, ['--no-warnings', 'scripts/project.mjs', 'bind',
+      f[role].roleDir, plan, grant], { cwd: REPO_ROOT, encoding: 'utf8', windowsHide: true,
+      env: { ...f.env, AGY_PRIME_MEMORY_CONFIG: configPath }, timeout: 6000 });
+    assert.ifError(r.error);
+    assert.equal(r.status, 1);
+    assert.match(JSON.parse(r.stderr).error, /^(project_lab_required|managed_library_paused)$/);
+    assert.equal(fs.existsSync(grant), false);
+  };
+  const first = await start(old);
+  const paused = path.join(f.root, 'paused');
+  fs.writeFileSync(paused, '');
+  assert.equal(await waitForExit(first), 0);
+  for (const role of ['primary','personal']) {
+    await shutdownRoleDaemon(f[role].roleDir);
+    refuse(role, path.join(f.root, role + '.json'));
+  }
+  fs.unlinkSync(paused);
+  for (const role of ['primary','personal']) {
+    const dir = f[role].roleDir;
+    const file = path.join(dir,'prime.sqlite');
+    const before = fs.readFileSync(file);
+    refuse(role, path.join(f.root, role + '.json'));
+    fs.writeFileSync(alias, JSON.stringify({ kernel: 'independent', memoryDir: dir }));
+    refuse(role, alias);
+    assert.deepEqual(fs.readFileSync(file), before);
+    assert.equal(fs.existsSync(path.join(dir,'project-checkpoint.json')), false);
+    const db = new CoreStore(dir, { libraryBinding: f[role].identity });
+    try {
+      assert.equal(db.one('PRAGMA user_version').user_version, 1);
+      assert.equal(db.one("SELECT COUNT(*) n FROM sqlite_master WHERE name LIKE 'j1_%'").n, 0);
+    } finally { db.close(); }
+  }
+  const current = await start();
+  for (const mode of ['--once','--status']) {
+    const r = await runCli([f.root,mode], f.env);
+    assert.equal(r.code,0);
+    assert.equal(r.json.ready,true);
+  }
+  fs.writeFileSync(paused, '');
+  assert.equal(await waitForExit(current), 0);
+  for (const role of ['primary','personal']) {
+    await shutdownRoleDaemon(f[role].roleDir);
+    const db = new Store(f[role].roleDir, { libraryBinding: f[role].identity });
+    try {
+      assert.equal(db.authorize(credentials[role].token).grant_id, credentials[role].grant_id);
+      for (const key of ['project_lab','project_checkpoint','project_recall']) assert.equal(db.meta(key), undefined);
+      assert.equal(db.one('PRAGMA integrity_check').integrity_check, 'ok');
+    } finally { db.close(); }
+  }
+  fs.unlinkSync(paused);
+  await start(old);
 });

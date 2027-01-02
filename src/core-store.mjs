@@ -4,6 +4,9 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { normalizeLibraryBinding, resolveRealPathForMatch } from './config.mjs';
+import { atomicWriteTextSync } from './atomic-file.mjs';
+import { assertLabLocation, assertProjectLab, labIdentity } from './project-lab.mjs';
+import { coversProject } from './project-scope.mjs';
 import { EXTERNAL_SOURCE_ID_RE, ExternalMemoryError, fallbackRedactSecrets, sanitizeContextTags } from './external-memory.mjs';
 
 export const digest = value => createHash('sha256').update(value).digest('hex');
@@ -222,6 +225,8 @@ function verifyManagedDbIdentity(db, canonicalDir, binding, mig) {
     generation = getMeta.get('generation')?.value;
     state = getMeta.get('state')?.value;
     manifestRaw = getMeta.get('manifest')?.value;
+    if (getMeta.get('project_lab') || getMeta.get('project_checkpoint') ||
+        db.prepare("SELECT 1 FROM sqlite_master WHERE name='j1_scopes'").get()) fail('unknown_library_format');
   } catch (err) {
     if (err instanceof ExternalMemoryError) throw err;
     if (isCorruptOrUnknownSqliteError(err) || /no such (?:table|column)/i.test(String(err?.message || ''))) {
@@ -307,7 +312,22 @@ export function preflightManagedLibrary(dir, rawBinding) {
 
 // All writers use the same synchronous transaction. A callback must never await a model.
 export class CoreStore {
-  constructor(dir, { maintenance = false, importing = false, libraryBinding, _onAfterPreflight } = {}) {
+  constructor(dir, { maintenance = false, importing = false, projectBackup = false, libraryBinding,
+    createProjectLab = false, projectAdmin = false, _onAfterPreflight } = {}) {
+    if (typeof createProjectLab !== 'boolean' || typeof projectAdmin !== 'boolean') fail('project_lab_required');
+    if (createProjectLab || projectAdmin) {
+      if (libraryBinding !== undefined || maintenance || importing || (projectAdmin && createProjectLab))
+        fail('project_lab_required');
+      assertLabLocation(dir);
+      if (createProjectLab) {
+        // Exclusive mkdir is the only public provisioning route. An existing
+        // directory, even an empty one, cannot be converted in place.
+        fs.mkdirSync(dir, { mode: 0o700 });
+        assertLabLocation(dir);
+      } else {
+        assertRegularManagedDatabaseFile(dir);
+      }
+    }
     if (libraryBinding !== undefined) {
       if (importing) fail('invalid_library_binding', 400);
       const binding = normalizeLibraryBinding(libraryBinding);
@@ -319,6 +339,7 @@ export class CoreStore {
       if (canonicalDir !== pre.dir) fail('library_requires_rebind');
       const preOpenMig = verifyManagedMigrationManifest(resolvedDir, canonicalDir, binding);
       this.dir = canonicalDir;
+      this.checkpoint = path.join(this.dir, 'project-checkpoint.json');
       this.file = assertRegularManagedDatabaseFile(resolvedDir);
       assertValidSqliteHeader(this.file);
       try {
@@ -347,19 +368,31 @@ export class CoreStore {
       return;
     }
 
-    fs.mkdirSync(dir, { recursive: true });
+    if (!createProjectLab && !projectAdmin) fs.mkdirSync(dir, { recursive: true });
     this.dir = resolveRealPathForMatch(dir);
     if (fs.existsSync(path.join(dir, 'memory.db')) || fs.existsSync(path.join(dir, 'records'))) {
       fail('legacy_directory_requires_migration');
     }
     this.file = path.join(dir, 'prime.sqlite');
     const fresh = !fs.existsSync(this.file);
-    if (importing && !fresh) fail('target_exists');
-    this.db = new DatabaseSync(this.file);
+    if ((importing || createProjectLab) && !fresh) fail('target_exists');
+    if (projectAdmin && fresh) fail('missing_library');
+    this.checkpoint = path.join(this.dir, 'project-checkpoint.json');
+    if (fresh && fs.existsSync(this.checkpoint)) fail('missing_project_library');
+    this.db = new DatabaseSync(projectAdmin ? toSqliteRwUri(this.file) : this.file);
     try {
       this.db.exec('PRAGMA busy_timeout=1500; PRAGMA locking_mode=EXCLUSIVE; PRAGMA foreign_keys=ON');
-      if (!fresh && (this.one('PRAGMA user_version').user_version !== schemaVersion ||
+      const version = this.one('PRAGMA user_version').user_version;
+      if (!fresh && (![schemaVersion,2].includes(version) ||
           this.meta('format') !== 'prime-independent')) fail('unknown_library_format');
+      if (projectAdmin) assertProjectLab(this);
+      if (version === 2) {
+        if (maintenance && !projectBackup) fail('project_recovery_requires_host');
+        if (!this.meta('project_checkpoint') || !fs.existsSync(this.checkpoint) ||
+            fs.readFileSync(this.checkpoint,'utf8') !== this.meta('project_checkpoint') ||
+            !this.one('SELECT id FROM j1_scopes LIMIT 1')) fail('project_checkpoint_mismatch');
+      } else if (!fresh && (this.meta('project_checkpoint') || fs.existsSync(this.checkpoint) ||
+          this.one("SELECT 1 FROM sqlite_master WHERE name='j1_scopes'"))) fail('project_downgrade');
       if (!fresh && !maintenance && this.meta('directory') !== this.dir) fail('library_requires_rebind');
       if (!fresh && !maintenance) this.assertOpen();
       this.db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL');
@@ -369,6 +402,7 @@ export class CoreStore {
           for (const [name, value] of Object.entries({ format: 'prime-independent', library_id: uid(),
             generation: uid(), directory: this.dir, epoch: uid(), state: importing?'importing':'open' })) this.set(name, value);
         }
+        if (createProjectLab) this.set('project_lab', labIdentity(this));
         if (!maintenance && this.dir !== this.meta('directory')) fail('library_requires_rebind');
         if (!maintenance && !importing) this.assertOpen();
         this.db.exec(EXTRA_SCHEMA);
@@ -382,7 +416,16 @@ export class CoreStore {
   meta(name) { return this.one('SELECT value FROM meta WHERE name=?', name)?.value; }
   set(name, value) { this.run('INSERT OR REPLACE INTO meta VALUES(?,?)', name, value); }
   identity() { return { library_id: this.meta('library_id'), generation: this.meta('generation') }; }
-  assertOpen() { if (this.meta('state') !== 'open') fail('library_restricted', 503); }
+  assertOpen() {
+    if (this.meta('state') !== 'open') fail('library_restricted',503);
+    const expected=this.meta('project_checkpoint');
+    if (expected) {
+      try {
+        if (fs.readFileSync(this.checkpoint,'utf8')===expected) return;
+      } catch { /* a missing checkpoint is never permission to regenerate it */ }
+      fail('project_checkpoint_mismatch',503);
+    }
+  }
   close() { this.db?.close(); this.db = null; }
   tx(fn) {
     this.db.exec('BEGIN IMMEDIATE');
@@ -394,6 +437,17 @@ export class CoreStore {
     } catch (err) { this.db.exec('ROLLBACK'); throw err; }
   }
 
+  // Publish the independent high-water mark before COMMIT. A crash in between
+  // leaves the library closed for reconciliation, never open on an older epoch.
+  sealProjects() {
+    const value = JSON.stringify({ ...this.identity(), checkpoint: uid() });
+    this.set('project_checkpoint',value);
+    atomicWriteTextSync(this.checkpoint,value,{mode:0o600});
+  }
+  managed(value) {
+    if (!value || !this.meta('project_checkpoint')) return false;
+    return this.all('SELECT location FROM j1_scopes').some(row => coversProject(JSON.parse(row.location),value));
+  }
   event(effect) {
     const previous = this.one('SELECT seq,chain FROM events ORDER BY seq DESC LIMIT 1');
     const seq = (previous?.seq || 0) + 1;
@@ -402,6 +456,7 @@ export class CoreStore {
   }
 
   grant(source, rights = ['read', 'write', 'restore']) {
+    if (source === 'jarvis2-project') fail('project_grant_required',403);
     if (!EXTERNAL_SOURCE_ID_RE.test(identifier(source))) fail('invalid_source', 400);
     return this.tx(() => {
       this.assertOpen();
@@ -473,7 +528,7 @@ export class CoreStore {
     const scope = this.one('SELECT revision,paused FROM scopes WHERE workspace=?', workspace);
     const rows = this.all(`SELECT id,revision,content,type,starts,expires FROM eligible_records
       WHERE workspace=? AND owner='@local' AND state='active' AND policy='default' ORDER BY id`, workspace);
-    const items = scope?.paused ? [] : rows.filter(r => (r.starts == null || r.starts <= at) &&
+    const items = scope?.paused || this.managed(workspace) ? [] : rows.filter(r => (r.starts == null || r.starts <= at) &&
       (r.expires == null || r.expires > at));
     const next = rows.reduce((end, r) => Math.min(end, ...[r.starts,r.expires].filter(t => t > at)), Infinity);
     const manifest = JSON.stringify([this.identity(), this.meta('epoch'), workspace, scope?.revision,
@@ -484,7 +539,7 @@ export class CoreStore {
   publish(snapshot, body) {
     return this.tx(() => {
       const { workspace, manifest } = snapshot;
-      if (manifest !== this.snapshot(workspace).manifest) return false;
+      if (this.managed(workspace) || manifest !== this.snapshot(workspace).manifest) return false;
       return !!this.run('UPDATE scopes SET pending=0,body=?,manifest=? WHERE workspace=?',
         clean(body), manifest, workspace).changes;
     });
@@ -492,6 +547,7 @@ export class CoreStore {
 
   summary(workspace) {
     workspace = resolveRealPathForMatch(workspace);
+    if (this.managed(workspace)) return '';
     const row = this.one('SELECT body,manifest FROM scopes WHERE workspace=?', workspace);
     if (!row?.manifest) return '';
     if (row.manifest === this.snapshot(workspace).manifest) return row.body;
