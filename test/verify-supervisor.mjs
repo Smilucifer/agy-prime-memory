@@ -319,6 +319,125 @@ function createDualFixture(t, opts = {}) {
   };
 }
 
+const LEGACY_STATUS_TOP_KEYS = new Set([
+  'schema',
+  'root',
+  'supervisorPid',
+  'startedAt',
+  'startedAtMs',
+  'updatedAt',
+  'updatedAtMs',
+  'heartbeatAt',
+  'heartbeatAtMs',
+  'heartbeatSeq',
+  'ttlMs',
+  'paused',
+  'ok',
+  'ready',
+  'reason',
+  'roles',
+]);
+
+async function spawnDecoyProcess(f, t) {
+  const decoy = spawn(
+    process.execPath,
+    ['-e', 'process.stdout.write("ready\\n"); setInterval(() => {}, 60000);'],
+    { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] },
+  );
+  f.trackPid(decoy.pid);
+  t.after(() => {
+    try {
+      if (decoy.exitCode === null) decoy.kill('SIGKILL');
+    } catch {
+      // ignore
+    }
+  });
+  await new Promise((resolve, reject) => {
+    let out = '';
+    const timer = setTimeout(() => reject(new Error('decoy process startup timeout')), 5000);
+    decoy.stdout.on('data', (chunk) => {
+      out += chunk.toString('utf8');
+      if (out.includes('ready')) {
+        clearTimeout(timer);
+        resolve();
+      }
+    });
+    decoy.once('exit', (code) => {
+      clearTimeout(timer);
+      reject(new Error(`decoy process exited prematurely with code ${code}`));
+    });
+  });
+  assert.equal(isPidAlive(decoy.pid), true);
+  return decoy;
+}
+
+function flipTokenString(val) {
+  const chars = [...val];
+  for (let i = chars.length - 1; i >= 0; i -= 1) {
+    const ch = chars[i];
+    if (/[0-9]/.test(ch)) {
+      chars[i] = ch === '0' ? '1' : '0';
+      return chars.join('');
+    }
+    if (/[a-f]/i.test(ch)) {
+      chars[i] = ch.toLowerCase() === 'a' ? 'b' : 'a';
+      return chars.join('');
+    }
+    if (/[a-z]/i.test(ch)) {
+      chars[i] = ch.toLowerCase() === 'x' ? 'y' : 'x';
+      return chars.join('');
+    }
+  }
+  return `${val}-mismatch`;
+}
+
+function collectExtraStringPaths(obj, prefix = []) {
+  const found = [];
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return found;
+  for (const [key, val] of Object.entries(obj)) {
+    if (prefix.length === 0 && LEGACY_STATUS_TOP_KEYS.has(key)) continue;
+    const nextPath = [...prefix, key];
+    if (typeof val === 'string' && val.length > 0) {
+      found.push({ path: nextPath, value: val });
+    } else if (val && typeof val === 'object' && !Array.isArray(val)) {
+      found.push(...collectExtraStringPaths(val, nextPath));
+    }
+  }
+  return found;
+}
+
+function pickInstanceFieldPaths(snapshot) {
+  const all = collectExtraStringPaths(snapshot);
+  const nonPath = all.filter(
+    ({ path: p }) => !/(path|pipe|socket|kind|mode|schema)/i.test(p.join('.')),
+  );
+  const preferred = nonPath.filter(({ path: p }) =>
+    /(instance|nonce|token|session|run|handshake|cookie|uid|uuid|id$)/i.test(p.join('.')),
+  );
+  if (preferred.length > 0) return preferred;
+  if (nonPath.length > 0) return nonPath;
+  return all;
+}
+
+function getAtPath(obj, keyPath) {
+  let cur = obj;
+  for (const key of keyPath) {
+    if (!cur || typeof cur !== 'object') return undefined;
+    cur = cur[key];
+  }
+  return cur;
+}
+
+function setAtPath(obj, keyPath, value) {
+  const clone = structuredClone(obj);
+  let cur = clone;
+  for (let i = 0; i < keyPath.length - 1; i += 1) {
+    cur = cur[keyPath[i]];
+  }
+  cur[keyPath[keyPath.length - 1]] = value;
+  return clone;
+}
+
 test('missing library cannot create empty DB and invalid migration/binding refuses launch', async (t) => {
   const f = createDualFixture(t, {
     primary: { createDb: true, migrationPhase: 'active' },
@@ -404,6 +523,10 @@ test('dual daemon supervision, singleton, --once read-only, independent crash re
 
   assert.notEqual(primaryPid1, personalPid1);
   assert.equal(initial.supervisorPid, sup.child.pid);
+  assert.equal(initial.roles.primary.ok, true);
+  assert.equal(initial.roles.primary.ready, true);
+  assert.equal(initial.roles.personal.ok, true);
+  assert.equal(initial.roles.personal.ready, true);
   assert.equal(initial.roles.primary.library_id, f.primary.identity.library_id);
   assert.equal(initial.roles.personal.library_id, f.personal.identity.library_id);
   assert.equal(initial.roles.primary.host, '127.0.0.1');
@@ -429,6 +552,10 @@ test('dual daemon supervision, singleton, --once read-only, independent crash re
   assert.equal(freshStatus.json?.ready, true);
   assert.equal(freshStatus.json?.stale, false);
   assert.equal(freshStatus.json?.supervisorAlive, true);
+  assert.equal(freshStatus.json?.roles?.primary?.ok, true);
+  assert.equal(freshStatus.json?.roles?.primary?.ready, true);
+  assert.equal(freshStatus.json?.roles?.personal?.ok, true);
+  assert.equal(freshStatus.json?.roles?.personal?.ready, true);
 
   // Supervised crash restart: kill primary ONLY; personal must remain untouched.
   process.kill(primaryPid1, 'SIGKILL');
@@ -507,6 +634,16 @@ test('dual daemon supervision, singleton, --once read-only, independent crash re
   );
   assert.equal(adopted.roles.primary.pid, primaryPid2, 'Re-launched supervisor must adopt live primary');
   assert.equal(adopted.roles.personal.pid, personalPid1, 'Re-launched supervisor must adopt live personal');
+  assert.equal(adopted.roles.primary.ok, true);
+  assert.equal(adopted.roles.primary.ready, true);
+  assert.equal(adopted.roles.personal.ok, true);
+  assert.equal(adopted.roles.personal.ready, true);
+
+  const adoptedStatus = await runCli([f.root, '--status'], f.env);
+  assert.equal(adoptedStatus.code, 0, adoptedStatus.stderr);
+  assert.equal(adoptedStatus.json?.ok, true);
+  assert.equal(adoptedStatus.json?.ready, true);
+  assert.equal(adoptedStatus.json?.supervisorAlive, true);
 });
 
 test('pause marker exits supervisor without killing children and blocks new launches', async (t) => {
@@ -524,6 +661,14 @@ test('pause marker exits supervisor without killing children and blocks new laun
   f.trackPid(primaryPid);
   f.trackPid(personalPid);
 
+  // Normal startup raw status.json must mark both roles ok:true and ready:true.
+  assert.equal(running.paused, false);
+  assert.equal(running.reason, 'ready');
+  assert.equal(running.roles.primary.ok, true);
+  assert.equal(running.roles.primary.ready, true);
+  assert.equal(running.roles.personal.ok, true);
+  assert.equal(running.roles.personal.ready, true);
+
   // Create root/paused -> supervisor must exit 0 cleanly and NOT kill running children.
   fs.writeFileSync(path.join(f.root, 'paused'), 'maintenance\n', 'utf8');
   const exitCode = await waitForExit(sup.child, 8000);
@@ -531,6 +676,19 @@ test('pause marker exits supervisor without killing children and blocks new laun
 
   assert.equal(isPidAlive(primaryPid), true, 'Pause must NOT kill primary daemon');
   assert.equal(isPidAlive(personalPid), true, 'Pause must NOT kill personal daemon');
+
+  // Raw status.json written on pause exit must set top-level AND both roles ok:false/ready:false while preserving PIDs.
+  const rawPausedStatus = JSON.parse(fs.readFileSync(path.join(f.root, 'status.json'), 'utf8'));
+  assert.equal(rawPausedStatus.paused, true);
+  assert.equal(rawPausedStatus.ok, false);
+  assert.equal(rawPausedStatus.ready, false);
+  assert.equal(rawPausedStatus.reason, 'paused');
+  assert.equal(rawPausedStatus.roles?.primary?.ok, false, 'Raw paused status must set primary ok:false');
+  assert.equal(rawPausedStatus.roles?.primary?.ready, false, 'Raw paused status must set primary ready:false');
+  assert.equal(rawPausedStatus.roles?.primary?.pid, primaryPid, 'Raw paused status must preserve primary pid');
+  assert.equal(rawPausedStatus.roles?.personal?.ok, false, 'Raw paused status must set personal ok:false');
+  assert.equal(rawPausedStatus.roles?.personal?.ready, false, 'Raw paused status must set personal ready:false');
+  assert.equal(rawPausedStatus.roles?.personal?.pid, personalPid, 'Raw paused status must preserve personal pid');
 
   // Read-only --once must fail closed on pause while still reporting live role PIDs.
   const oncePaused = await runCli([f.root, '--once'], f.env);
@@ -542,11 +700,20 @@ test('pause marker exits supervisor without killing children and blocks new laun
   assert.equal(oncePaused.json?.roles?.primary?.pid, primaryPid);
   assert.equal(oncePaused.json?.roles?.personal?.pid, personalPid);
 
-  // --status reports paused and ready: false.
+  // --status reports paused, ready:false, supervisorAlive:false, and both roles ok:false/ready:false with PIDs preserved.
   const statusPaused = await runCli([f.root, '--status'], f.env);
   assert.equal(statusPaused.code, 1);
   assert.equal(statusPaused.json?.paused, true);
+  assert.equal(statusPaused.json?.ok, false);
   assert.equal(statusPaused.json?.ready, false);
+  assert.equal(statusPaused.json?.supervisorAlive, false);
+  assert.equal(statusPaused.json?.reason, 'paused');
+  assert.equal(statusPaused.json?.roles?.primary?.ok, false);
+  assert.equal(statusPaused.json?.roles?.primary?.ready, false);
+  assert.equal(statusPaused.json?.roles?.primary?.pid, primaryPid);
+  assert.equal(statusPaused.json?.roles?.personal?.ok, false);
+  assert.equal(statusPaused.json?.roles?.personal?.ready, false);
+  assert.equal(statusPaused.json?.roles?.personal?.pid, personalPid);
 
   // Shut down primary while paused, then invoke supervisor -> must exit 0 and NOT relaunch primary.
   await shutdownRoleDaemon(f.primary.roleDir);
@@ -554,6 +721,31 @@ test('pause marker exits supervisor without killing children and blocks new laun
 
   const relaunch = await runCli([f.root], f.env, 8000);
   assert.equal(relaunch.code, 0, 'Supervisor started under root/paused must exit 0 cleanly');
+
+  const rawPausedOnStart = JSON.parse(fs.readFileSync(path.join(f.root, 'status.json'), 'utf8'));
+  assert.equal(rawPausedOnStart.paused, true);
+  assert.equal(rawPausedOnStart.ok, false);
+  assert.equal(rawPausedOnStart.ready, false);
+  assert.equal(rawPausedOnStart.reason, 'paused');
+  assert.equal(rawPausedOnStart.roles?.primary?.ok, false);
+  assert.equal(rawPausedOnStart.roles?.primary?.ready, false);
+  assert.equal(rawPausedOnStart.roles?.primary?.pid, null);
+  assert.equal(rawPausedOnStart.roles?.personal?.ok, false);
+  assert.equal(rawPausedOnStart.roles?.personal?.ready, false);
+  assert.equal(rawPausedOnStart.roles?.personal?.pid, personalPid);
+
+  const statusPausedOnStart = await runCli([f.root, '--status'], f.env);
+  assert.equal(statusPausedOnStart.code, 1);
+  assert.equal(statusPausedOnStart.json?.paused, true);
+  assert.equal(statusPausedOnStart.json?.ok, false);
+  assert.equal(statusPausedOnStart.json?.ready, false);
+  assert.equal(statusPausedOnStart.json?.supervisorAlive, false);
+  assert.equal(statusPausedOnStart.json?.reason, 'paused');
+  assert.equal(statusPausedOnStart.json?.roles?.primary?.ok, false);
+  assert.equal(statusPausedOnStart.json?.roles?.primary?.ready, false);
+  assert.equal(statusPausedOnStart.json?.roles?.personal?.ok, false);
+  assert.equal(statusPausedOnStart.json?.roles?.personal?.ready, false);
+  assert.equal(statusPausedOnStart.json?.roles?.personal?.pid, personalPid);
 
   const onceAfter = await runCli([f.root, '--once'], f.env);
   assert.equal(onceAfter.code, 1);
@@ -835,27 +1027,84 @@ test('identities.json is required (BOM tolerant) in all modes, fails closed even
   assert.equal(isPidAlive(personalPid), true);
 });
 
-test('--status checks live role PIDs and authenticated health non-mutatingly, and supervisor_stopped is always ok:false ready:false', async (t) => {
+test('--status checks live role PIDs and authenticated health non-mutatingly, rejects same-boot PID reuse, and forces ok:false/ready:false on pause/stop', async (t) => {
   const f = createDualFixture(t);
 
-  // Verify buildSupervisorStatusPayload always sets ok:false ready:false for supervisor_stopped.
-  const stoppedPayload = supInternal.buildSupervisorStatusPayload({
+  const makeHealthyRoleInputs = () => ({
+    primary: {
+      role: 'primary',
+      state: 'ok',
+      ok: true,
+      ready: true,
+      pid: 1001,
+      host: '127.0.0.1',
+      port: 12345,
+      reason: 'healthy',
+    },
+    personal: {
+      role: 'personal',
+      state: 'ok',
+      ok: true,
+      ready: true,
+      pid: 1002,
+      host: '127.0.0.1',
+      port: 12346,
+      reason: 'healthy',
+    },
+  });
+
+  // Normal healthy payload keeps both roles ok:true and ready:true.
+  const healthyPayload = supInternal.buildSupervisorStatusPayload({
     root: f.root,
     supervisorPid: process.pid,
     startedAt: new Date().toISOString(),
     startedAtMs: Date.now(),
-    heartbeatSeq: 3,
+    heartbeatSeq: 2,
     ttlMs: 10_000,
     paused: false,
-    reasonOverride: 'supervisor_stopped',
-    roles: {
-      primary: { role: 'primary', state: 'ok', ok: true, ready: true, pid: 1001, reason: 'healthy' },
-      personal: { role: 'personal', state: 'ok', ok: true, ready: true, pid: 1002, reason: 'healthy' },
-    },
+    stopped: false,
+    roles: makeHealthyRoleInputs(),
   });
-  assert.equal(stoppedPayload.reason, 'supervisor_stopped');
-  assert.equal(stoppedPayload.ok, false);
-  assert.equal(stoppedPayload.ready, false);
+  assert.equal(healthyPayload.reason, 'ready');
+  assert.equal(healthyPayload.ok, true);
+  assert.equal(healthyPayload.ready, true);
+  assert.equal(healthyPayload.roles.primary.state, 'ok');
+  assert.equal(healthyPayload.roles.primary.ok, true);
+  assert.equal(healthyPayload.roles.primary.ready, true);
+  assert.equal(healthyPayload.roles.primary.pid, 1001);
+  assert.equal(healthyPayload.roles.personal.state, 'ok');
+  assert.equal(healthyPayload.roles.personal.ok, true);
+  assert.equal(healthyPayload.roles.personal.ready, true);
+  assert.equal(healthyPayload.roles.personal.pid, 1002);
+
+  // Verify buildSupervisorStatusPayload always sets top-level AND both roles ok:false/ready:false on stop or pause while preserving diagnostic PIDs.
+  for (const variant of [
+    { label: 'reasonOverride supervisor_stopped', opts: { paused: false, reasonOverride: 'supervisor_stopped' }, expectedReason: 'supervisor_stopped' },
+    { label: 'stopped flag', opts: { paused: false, stopped: true }, expectedReason: 'supervisor_stopped' },
+    { label: 'paused flag', opts: { paused: true, stopped: false }, expectedReason: 'paused' },
+  ]) {
+    const payload = supInternal.buildSupervisorStatusPayload({
+      root: f.root,
+      supervisorPid: process.pid,
+      startedAt: new Date().toISOString(),
+      startedAtMs: Date.now(),
+      heartbeatSeq: 3,
+      ttlMs: 10_000,
+      roles: makeHealthyRoleInputs(),
+      ...variant.opts,
+    });
+    assert.equal(payload.reason, variant.expectedReason, variant.label);
+    assert.equal(payload.ok, false, variant.label);
+    assert.equal(payload.ready, false, variant.label);
+    assert.equal(payload.roles.primary.ok, false, `${variant.label}: primary.ok must be false`);
+    assert.equal(payload.roles.primary.ready, false, `${variant.label}: primary.ready must be false`);
+    assert.equal(payload.roles.primary.pid, 1001, `${variant.label}: primary.pid must be preserved`);
+    assert.equal(payload.roles.primary.port, 12345, `${variant.label}: primary.port must be preserved`);
+    assert.equal(payload.roles.personal.ok, false, `${variant.label}: personal.ok must be false`);
+    assert.equal(payload.roles.personal.ready, false, `${variant.label}: personal.ready must be false`);
+    assert.equal(payload.roles.personal.pid, 1002, `${variant.label}: personal.pid must be preserved`);
+    assert.equal(payload.roles.personal.port, 12346, `${variant.label}: personal.port must be preserved`);
+  }
 
   const sup = spawnSupervisor(f.root, f.env);
   f.trackSupervisor(sup.child);
@@ -874,34 +1123,77 @@ test('--status checks live role PIDs and authenticated health non-mutatingly, an
   f.trackPid(primaryPid);
   f.trackPid(personalPid);
 
+  // Verify normal startup raw snapshot role fields and capture the full real snapshot (including any new instance fields).
+  const realRunningSnapshot = JSON.parse(fs.readFileSync(path.join(f.root, 'status.json'), 'utf8'));
+  assert.equal(realRunningSnapshot.ok, true);
+  assert.equal(realRunningSnapshot.ready, true);
+  assert.equal(realRunningSnapshot.roles?.primary?.state, 'ok');
+  assert.equal(realRunningSnapshot.roles?.primary?.ok, true);
+  assert.equal(realRunningSnapshot.roles?.primary?.ready, true);
+  assert.equal(realRunningSnapshot.roles?.personal?.state, 'ok');
+  assert.equal(realRunningSnapshot.roles?.personal?.ok, true);
+  assert.equal(realRunningSnapshot.roles?.personal?.ready, true);
+
+  const primaryDesc = JSON.parse(
+    fs.readFileSync(path.join(f.primary.roleDir, 'agy-prime-memory-daemon.json'), 'utf8'),
+  );
+  const personalDesc = JSON.parse(
+    fs.readFileSync(path.join(f.personal.roleDir, 'agy-prime-memory-daemon.json'), 'utf8'),
+  );
+
   const healthyStatus = await runCli([f.root, '--status'], f.env);
   assert.equal(healthyStatus.code, 0, healthyStatus.stderr);
   assert.equal(healthyStatus.json?.ok, true);
   assert.equal(healthyStatus.json?.ready, true);
+  assert.equal(healthyStatus.json?.stale, false);
+  assert.equal(healthyStatus.json?.supervisorAlive, true);
+  assert.equal(healthyStatus.json?.reason, 'ready');
+  assert.equal(healthyStatus.json?.roles?.primary?.ok, true);
+  assert.equal(healthyStatus.json?.roles?.primary?.ready, true);
   assert.equal(healthyStatus.json?.roles?.primary?.pidAlive, true);
   assert.equal(healthyStatus.json?.roles?.primary?.healthOk, true);
+  assert.equal(healthyStatus.json?.roles?.personal?.ok, true);
+  assert.equal(healthyStatus.json?.roles?.personal?.ready, true);
   assert.equal(healthyStatus.json?.roles?.personal?.pidAlive, true);
   assert.equal(healthyStatus.json?.roles?.personal?.healthOk, true);
+  assert.equal(healthyStatus.stdout.includes(primaryDesc.token), false);
+  assert.equal(healthyStatus.stdout.includes(personalDesc.token), false);
 
-  // Stop supervisor so we can deterministically inspect fresh status.json edge cases against live/dead daemons.
+  // Stop supervisor so we can deterministically inspect same-boot PID reuse and fresh status.json edge cases against live/dead daemons.
   sup.child.kill('SIGKILL');
   await waitForExit(sup.child, 5000);
+  assert.equal(isPidAlive(sup.child.pid), false);
+
+  // --once does NOT require a running supervisor when both daemons are genuinely healthy.
+  const onceWithoutSup = await runCli([f.root, '--once'], f.env);
+  assert.equal(onceWithoutSup.code, 0, onceWithoutSup.stderr);
+  assert.equal(onceWithoutSup.json?.ok, true);
+  assert.equal(onceWithoutSup.json?.ready, true);
+  assert.equal(onceWithoutSup.json?.roles?.primary?.ok, true);
+  assert.equal(onceWithoutSup.json?.roles?.primary?.pid, primaryPid);
+  assert.equal(onceWithoutSup.json?.roles?.personal?.ok, true);
+  assert.equal(onceWithoutSup.json?.roles?.personal?.pid, personalPid);
+
+  // Spawn an unrelated process in the SAME boot cycle to simulate same-boot PID reuse.
+  const decoy = await spawnDecoyProcess(f, t);
 
   const writeFreshStatus = (overrides = {}) => {
     const nowMs = Date.now();
     const nowIso = new Date(nowMs).toISOString();
+    const base = structuredClone(realRunningSnapshot);
     fs.writeFileSync(
       path.join(f.root, 'status.json'),
       JSON.stringify(
         {
+          ...base,
           schema: 'pm-supervisor-status.v1',
           root: f.root,
-          supervisorPid: process.pid,
+          supervisorPid: decoy.pid,
           updatedAt: nowIso,
           updatedAtMs: nowMs,
           heartbeatAt: nowIso,
           heartbeatAtMs: nowMs,
-          heartbeatSeq: 10,
+          heartbeatSeq: (Number.isInteger(base.heartbeatSeq) ? base.heartbeatSeq : 10) + 1,
           ttlMs: 30_000,
           paused: false,
           ok: true,
@@ -909,14 +1201,14 @@ test('--status checks live role PIDs and authenticated health non-mutatingly, an
           reason: 'ready',
           roles: {
             primary: {
-              ...running.roles.primary,
+              ...base.roles.primary,
               state: 'ok',
               ok: true,
               ready: true,
               pid: primaryPid,
             },
             personal: {
-              ...running.roles.personal,
+              ...base.roles.personal,
               state: 'ok',
               ok: true,
               ready: true,
@@ -932,15 +1224,62 @@ test('--status checks live role PIDs and authenticated health non-mutatingly, an
     );
   };
 
-  // Even if a fresh status.json with supervisor_stopped mistakenly had ok:true/ready:true and live PIDs, --status must fail.
+  // Regression: complete real snapshot (including new instance field) hijacked by an unrelated same-boot PID
+  // while both daemons remain healthy MUST NOT report supervisorAlive:true or ready:true.
+  for (const hijackerPid of [decoy.pid, process.pid]) {
+    writeFreshStatus({ supervisorPid: hijackerPid });
+    const pidReuseStatus = await runCli([f.root, '--status'], f.env);
+    assert.equal(pidReuseStatus.code, 1, `Same-boot unrelated pid=${hijackerPid} must never exit 0`);
+    assert.equal(pidReuseStatus.json?.ok, false);
+    assert.equal(pidReuseStatus.json?.ready, false);
+    assert.equal(pidReuseStatus.json?.stale, false);
+    assert.equal(pidReuseStatus.json?.supervisorAlive, false);
+    assert.equal(pidReuseStatus.json?.supervisorPid, hijackerPid);
+    assert.equal(pidReuseStatus.json?.reason, 'supervisor_not_running');
+    assert.equal(pidReuseStatus.json?.roles?.primary?.pidAlive, true);
+    assert.equal(pidReuseStatus.json?.roles?.primary?.healthOk, true);
+    assert.equal(pidReuseStatus.json?.roles?.personal?.pidAlive, true);
+    assert.equal(pidReuseStatus.json?.roles?.personal?.healthOk, true);
+    assert.equal(pidReuseStatus.stdout.includes(primaryDesc.token), false);
+    assert.equal(pidReuseStatus.stdout.includes(personalDesc.token), false);
+  }
+  assert.equal(isPidAlive(decoy.pid), true, '--status must never kill unrelated PID');
+  assert.equal(isPidAlive(primaryPid), true);
+  assert.equal(isPidAlive(personalPid), true);
+
+  // Even if a fresh status.json with supervisor_stopped mistakenly had ok:true/ready:true and live PIDs, --status must fail both top-level and both roles.
   writeFreshStatus({ reason: 'supervisor_stopped', ok: true, ready: true });
   const stoppedStatus = await runCli([f.root, '--status'], f.env);
   assert.equal(stoppedStatus.code, 1);
   assert.equal(stoppedStatus.json?.ok, false);
   assert.equal(stoppedStatus.json?.ready, false);
+  assert.equal(stoppedStatus.json?.supervisorAlive, false);
   assert.equal(stoppedStatus.json?.reason, 'supervisor_stopped');
+  assert.equal(stoppedStatus.json?.roles?.primary?.ok, false);
+  assert.equal(stoppedStatus.json?.roles?.primary?.ready, false);
+  assert.equal(stoppedStatus.json?.roles?.primary?.pid, primaryPid);
+  assert.equal(stoppedStatus.json?.roles?.personal?.ok, false);
+  assert.equal(stoppedStatus.json?.roles?.personal?.ready, false);
+  assert.equal(stoppedStatus.json?.roles?.personal?.pid, personalPid);
 
-  // Alive role PID whose authenticated /health check fails must fail --status without killing the daemon.
+  // Even if a paused status.json mistakenly had ok:true/ready:true on roles, --status must force both roles ok:false/ready:false while keeping PIDs.
+  writeFreshStatus({ paused: true, reason: 'paused', ok: true, ready: true });
+  const pausedSnapStatus = await runCli([f.root, '--status'], f.env);
+  assert.equal(pausedSnapStatus.code, 1);
+  assert.equal(pausedSnapStatus.json?.paused, true);
+  assert.equal(pausedSnapStatus.json?.ok, false);
+  assert.equal(pausedSnapStatus.json?.ready, false);
+  assert.equal(pausedSnapStatus.json?.supervisorAlive, false);
+  assert.equal(pausedSnapStatus.json?.reason, 'paused');
+  assert.equal(pausedSnapStatus.json?.roles?.primary?.ok, false);
+  assert.equal(pausedSnapStatus.json?.roles?.primary?.ready, false);
+  assert.equal(pausedSnapStatus.json?.roles?.primary?.pid, primaryPid);
+  assert.equal(pausedSnapStatus.json?.roles?.personal?.ok, false);
+  assert.equal(pausedSnapStatus.json?.roles?.personal?.ready, false);
+  assert.equal(pausedSnapStatus.json?.roles?.personal?.pid, personalPid);
+
+  // Alive role PID whose authenticated /health check fails must fail --status without killing the daemon,
+  // and must preserve per-role health_unauthorized diagnostics even when supervisor_not_running takes top-level precedence.
   writeFreshStatus({ reason: 'ready', ok: true, ready: true });
   const personalDescPath = path.join(f.personal.roleDir, 'agy-prime-memory-daemon.json');
   const origPersonalDescRaw = fs.readFileSync(personalDescPath, 'utf8');
@@ -951,8 +1290,14 @@ test('--status checks live role PIDs and authenticated health non-mutatingly, an
     assert.equal(authFailStatus.code, 1);
     assert.equal(authFailStatus.json?.ok, false);
     assert.equal(authFailStatus.json?.ready, false);
-    assert.equal(authFailStatus.json?.reason, 'role_offline');
+    assert.equal(authFailStatus.json?.supervisorAlive, false);
+    assert.ok(
+      authFailStatus.json?.reason === 'supervisor_not_running' ||
+        authFailStatus.json?.reason === 'role_offline',
+      `Unexpected top-level reason: ${authFailStatus.json?.reason}`,
+    );
     assert.equal(authFailStatus.json?.roles?.primary?.ok, true);
+    assert.equal(authFailStatus.json?.roles?.primary?.pidAlive, true);
     assert.equal(authFailStatus.json?.roles?.primary?.healthOk, true);
     assert.equal(authFailStatus.json?.roles?.personal?.ok, false);
     assert.equal(authFailStatus.json?.roles?.personal?.pidAlive, true);
@@ -963,7 +1308,7 @@ test('--status checks live role PIDs and authenticated health non-mutatingly, an
     fs.writeFileSync(personalDescPath, origPersonalDescRaw, 'utf8');
   }
 
-  // Dead role PID while status.json is still fresh must fail --status immediately.
+  // Dead role PID while status.json is still fresh must fail --status immediately and preserve role_pid_dead diagnostics.
   await shutdownRoleDaemon(f.personal.roleDir);
   assert.equal(isPidAlive(personalPid), false);
   writeFreshStatus({ reason: 'ready', ok: true, ready: true });
@@ -973,8 +1318,12 @@ test('--status checks live role PIDs and authenticated health non-mutatingly, an
   assert.equal(deadRoleStatus.json?.ok, false);
   assert.equal(deadRoleStatus.json?.ready, false);
   assert.equal(deadRoleStatus.json?.stale, false);
-  assert.equal(deadRoleStatus.json?.supervisorAlive, true);
-  assert.equal(deadRoleStatus.json?.reason, 'role_offline');
+  assert.equal(deadRoleStatus.json?.supervisorAlive, false);
+  assert.ok(
+    deadRoleStatus.json?.reason === 'supervisor_not_running' ||
+      deadRoleStatus.json?.reason === 'role_offline',
+    `Unexpected top-level reason: ${deadRoleStatus.json?.reason}`,
+  );
   assert.equal(deadRoleStatus.json?.roles?.primary?.ok, true);
   assert.equal(deadRoleStatus.json?.roles?.primary?.pidAlive, true);
   assert.equal(deadRoleStatus.json?.roles?.primary?.healthOk, true);
@@ -982,6 +1331,294 @@ test('--status checks live role PIDs and authenticated health non-mutatingly, an
   assert.equal(deadRoleStatus.json?.roles?.personal?.pidAlive, false);
   assert.equal(deadRoleStatus.json?.roles?.personal?.healthOk, false);
   assert.equal(deadRoleStatus.json?.roles?.personal?.reason, 'role_pid_dead');
+});
+
+test('--status requires live same-root supervisor handshake matching pid, startedAtMs, root, and instance id without mutating DBs or leaking secrets', async (t) => {
+  const f = createDualFixture(t, {
+    env: {
+      PM_SUPERVISOR_POLL_MS: '30000',
+      PM_SUPERVISOR_STATUS_TTL_MS: '60000',
+    },
+  });
+  const sup = spawnSupervisor(f.root, f.env);
+  f.trackSupervisor(sup.child);
+
+  const running = await waitForStatus(
+    f.root,
+    (s) =>
+      s.ok === true &&
+      s.ready === true &&
+      s.roles?.primary?.state === 'ok' &&
+      s.roles?.personal?.state === 'ok',
+    20_000,
+  );
+  const primaryPid = running.roles.primary.pid;
+  const personalPid = running.roles.personal.pid;
+  f.trackPid(primaryPid);
+  f.trackPid(personalPid);
+
+  const statusPath = path.join(f.root, 'status.json');
+  const snapObj = JSON.parse(fs.readFileSync(statusPath, 'utf8'));
+  const instanceFields = pickInstanceFieldPaths(snapObj);
+  assert.ok(
+    instanceFields.length >= 1,
+    'Live supervisor status.json must include a random supervisor instance identifier field',
+  );
+
+  const primaryDescPath = path.join(f.primary.roleDir, 'agy-prime-memory-daemon.json');
+  const personalDescPath = path.join(f.personal.roleDir, 'agy-prime-memory-daemon.json');
+  const primaryToken = JSON.parse(fs.readFileSync(primaryDescPath, 'utf8')).token;
+  const personalToken = JSON.parse(fs.readFileSync(personalDescPath, 'utf8')).token;
+  const primaryDbPath = path.join(f.primary.roleDir, 'prime.sqlite');
+  const personalDbPath = path.join(f.personal.roleDir, 'prime.sqlite');
+  const primaryDbBefore = fs.statSync(primaryDbPath);
+  const personalDbBefore = fs.statSync(personalDbPath);
+
+  const assertNoSecretLeak = (res) => {
+    assert.equal(res.stdout.includes(primaryToken), false, '--status stdout must not leak primary token');
+    assert.equal(res.stdout.includes(personalToken), false, '--status stdout must not leak personal token');
+    assert.equal(res.stderr.includes(primaryToken), false, '--status stderr must not leak primary token');
+    assert.equal(res.stderr.includes(personalToken), false, '--status stderr must not leak personal token');
+  };
+
+  // 1. Live same-root supervisor answers handshake cleanly -> ready:true.
+  const baseline = await runCli([f.root, '--status'], f.env, 5000);
+  assert.equal(baseline.code, 0, baseline.stderr);
+  assert.equal(baseline.json?.ok, true);
+  assert.equal(baseline.json?.ready, true);
+  assert.equal(baseline.json?.supervisorAlive, true);
+  assert.equal(baseline.json?.reason, 'ready');
+  assertNoSecretLeak(baseline);
+
+  // 2. While live supervisor is running, a role auth failure yields supervisorAlive:true and top-level reason:role_offline.
+  const origPersonalDescRaw = fs.readFileSync(personalDescPath, 'utf8');
+  fs.writeFileSync(
+    personalDescPath,
+    JSON.stringify({ ...JSON.parse(origPersonalDescRaw), token: '0'.repeat(48) }, null, 2),
+    'utf8',
+  );
+  try {
+    const liveAuthFail = await runCli([f.root, '--status'], f.env, 5000);
+    assert.equal(liveAuthFail.code, 1);
+    assert.equal(liveAuthFail.json?.ok, false);
+    assert.equal(liveAuthFail.json?.ready, false);
+    assert.equal(liveAuthFail.json?.supervisorAlive, true);
+    assert.equal(liveAuthFail.json?.reason, 'role_offline');
+    assert.equal(liveAuthFail.json?.roles?.primary?.ok, true);
+    assert.equal(liveAuthFail.json?.roles?.personal?.ok, false);
+    assert.equal(liveAuthFail.json?.roles?.personal?.reason, 'health_unauthorized');
+    assertNoSecretLeak(liveAuthFail);
+  } finally {
+    fs.writeFileSync(personalDescPath, origPersonalDescRaw, 'utf8');
+  }
+
+  const decoy = await spawnDecoyProcess(f, t);
+  const writeSnap = (obj) => {
+    fs.writeFileSync(statusPath, JSON.stringify(obj, null, 2), 'utf8');
+  };
+
+  try {
+    // 3. Mismatched startedAtMs (same boot cycle, live supervisor present) -> must fail.
+    writeSnap({
+      ...snapObj,
+      startedAtMs: snapObj.startedAtMs - 1000,
+      startedAt: new Date(snapObj.startedAtMs - 1000).toISOString(),
+    });
+    const badStartRes = await runCli([f.root, '--status'], f.env, 5000);
+    assert.equal(badStartRes.code, 1);
+    assert.equal(badStartRes.json?.ok, false);
+    assert.equal(badStartRes.json?.ready, false);
+    assert.equal(badStartRes.json?.stale, false);
+    assert.equal(badStartRes.json?.supervisorAlive, false);
+    assert.equal(badStartRes.json?.reason, 'supervisor_not_running');
+    assertNoSecretLeak(badStartRes);
+
+    // 4. Mismatched supervisorPid (unrelated live same-boot PID while real supervisor is listening) -> must fail.
+    writeSnap({ ...snapObj, supervisorPid: decoy.pid });
+    const badPidRes = await runCli([f.root, '--status'], f.env, 5000);
+    assert.equal(badPidRes.code, 1);
+    assert.equal(badPidRes.json?.ok, false);
+    assert.equal(badPidRes.json?.ready, false);
+    assert.equal(badPidRes.json?.stale, false);
+    assert.equal(badPidRes.json?.supervisorAlive, false);
+    assert.equal(badPidRes.json?.reason, 'supervisor_not_running');
+    assertNoSecretLeak(badPidRes);
+
+    // 5. Mismatched root in status.json -> must fail.
+    writeSnap({ ...snapObj, root: path.join(f.sandbox, 'different-root') });
+    const badRootRes = await runCli([f.root, '--status'], f.env, 5000);
+    assert.equal(badRootRes.code, 1);
+    assert.equal(badRootRes.json?.ok, false);
+    assert.equal(badRootRes.json?.ready, false);
+    assert.equal(badRootRes.json?.reason, 'status_root_mismatch');
+    assertNoSecretLeak(badRootRes);
+
+    // 6. Mismatched random supervisor instance identifier -> must fail.
+    let badInstanceSnap = structuredClone(snapObj);
+    for (const field of instanceFields) {
+      badInstanceSnap = setAtPath(badInstanceSnap, field.path, flipTokenString(field.value));
+    }
+    writeSnap(badInstanceSnap);
+    const badInstanceRes = await runCli([f.root, '--status'], f.env, 5000);
+    assert.equal(badInstanceRes.code, 1);
+    assert.equal(badInstanceRes.json?.ok, false);
+    assert.equal(badInstanceRes.json?.ready, false);
+    assert.equal(badInstanceRes.json?.stale, false);
+    assert.equal(badInstanceRes.json?.supervisorAlive, false);
+    assert.equal(badInstanceRes.json?.reason, 'supervisor_not_running');
+    assertNoSecretLeak(badInstanceRes);
+
+    // 7. Old-format fresh snapshot without the new instance identifier -> fails closed cleanly without crashing.
+    const legacyOnlySnap = {};
+    for (const key of LEGACY_STATUS_TOP_KEYS) {
+      if (Object.hasOwn(snapObj, key)) legacyOnlySnap[key] = structuredClone(snapObj[key]);
+    }
+    writeSnap(legacyOnlySnap);
+    const legacySnapRes = await runCli([f.root, '--status'], f.env, 5000);
+    assert.equal(legacySnapRes.code, 1);
+    assert.equal(legacySnapRes.json?.ok, false);
+    assert.equal(legacySnapRes.json?.ready, false);
+    assert.equal(legacySnapRes.json?.stale, false);
+    assert.equal(legacySnapRes.json?.supervisorAlive, false);
+    assert.equal(legacySnapRes.json?.reason, 'supervisor_not_running');
+    assertNoSecretLeak(legacySnapRes);
+  } finally {
+    writeSnap(snapObj);
+  }
+
+  // 8. Restoring the real snapshot immediately passes again, and no DB files were mutated.
+  const recoveredLive = await runCli([f.root, '--status'], f.env, 5000);
+  assert.equal(recoveredLive.code, 0, recoveredLive.stderr);
+  assert.equal(recoveredLive.json?.ok, true);
+  assert.equal(recoveredLive.json?.ready, true);
+  assert.equal(recoveredLive.json?.supervisorAlive, true);
+  assertNoSecretLeak(recoveredLive);
+
+  const primaryDbAfter = fs.statSync(primaryDbPath);
+  const personalDbAfter = fs.statSync(personalDbPath);
+  assert.equal(primaryDbAfter.size, primaryDbBefore.size, '--status must not write to primary DB');
+  assert.equal(primaryDbAfter.mtimeMs, primaryDbBefore.mtimeMs, '--status must not modify primary DB');
+  assert.equal(personalDbAfter.size, personalDbBefore.size, '--status must not write to personal DB');
+  assert.equal(personalDbAfter.mtimeMs, personalDbBefore.mtimeMs, '--status must not modify personal DB');
+
+  // 9. Cross-root real supervisor impersonation: a live supervisor from another root cannot vouch for f.root.
+  const fOther = createDualFixture(t);
+  const supOther = spawnSupervisor(fOther.root, fOther.env);
+  fOther.trackSupervisor(supOther.child);
+  const otherReady = await waitForStatus(
+    fOther.root,
+    (s) => s.ok === true && s.ready === true && s.roles?.primary?.state === 'ok' && s.roles?.personal?.state === 'ok',
+    20_000,
+  );
+  fOther.trackPid(otherReady.roles.primary.pid);
+  fOther.trackPid(otherReady.roles.personal.pid);
+  const otherSnap = JSON.parse(fs.readFileSync(path.join(fOther.root, 'status.json'), 'utf8'));
+
+  sup.child.kill('SIGKILL');
+  await waitForExit(sup.child, 5000);
+
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  writeSnap({
+    ...structuredClone(otherSnap),
+    root: f.root,
+    updatedAt: nowIso,
+    updatedAtMs: nowMs,
+    heartbeatAt: nowIso,
+    heartbeatAtMs: nowMs,
+    ttlMs: 60_000,
+    paused: false,
+    ok: true,
+    ready: true,
+    reason: 'ready',
+    roles: structuredClone(snapObj.roles),
+  });
+
+  const crossRootRes = await runCli([f.root, '--status'], f.env, 5000);
+  assert.equal(crossRootRes.code, 1);
+  assert.equal(crossRootRes.json?.ok, false);
+  assert.equal(crossRootRes.json?.ready, false);
+  assert.equal(crossRootRes.json?.stale, false);
+  assert.equal(crossRootRes.json?.supervisorAlive, false);
+  assert.equal(crossRootRes.json?.reason, 'supervisor_not_running');
+  assertNoSecretLeak(crossRootRes);
+
+  const otherHealthy = await runCli([fOther.root, '--status'], fOther.env, 5000);
+  assert.equal(otherHealthy.code, 0, otherHealthy.stderr);
+  assert.equal(otherHealthy.json?.ok, true);
+  assert.equal(otherHealthy.json?.ready, true);
+  assert.equal(otherHealthy.json?.supervisorAlive, true);
+
+  // 10. Fast restart on f.root adopts live daemons, rotates the instance identifier, and restores --status ready:true.
+  const supRestart = spawnSupervisor(f.root, f.env);
+  f.trackSupervisor(supRestart.child);
+  const restartedSnap = await waitForStatus(
+    f.root,
+    (s) => s.supervisorPid === supRestart.child.pid && s.ok === true && s.ready === true,
+    10_000,
+  );
+  assert.equal(restartedSnap.roles.primary.pid, primaryPid);
+  assert.equal(restartedSnap.roles.personal.pid, personalPid);
+  assert.equal(restartedSnap.roles.primary.ok, true);
+  assert.equal(restartedSnap.roles.primary.ready, true);
+  assert.equal(restartedSnap.roles.personal.ok, true);
+  assert.equal(restartedSnap.roles.personal.ready, true);
+  for (const field of instanceFields) {
+    const restartedVal = getAtPath(restartedSnap, field.path);
+    assert.equal(typeof restartedVal, 'string');
+    assert.ok(restartedVal.length > 0);
+    assert.notEqual(
+      restartedVal,
+      field.value,
+      `Restarted supervisor must rotate instance field ${field.path.join('.')}`,
+    );
+  }
+
+  const restartedStatus = await runCli([f.root, '--status'], f.env, 5000);
+  assert.equal(restartedStatus.code, 0, restartedStatus.stderr);
+  assert.equal(restartedStatus.json?.ok, true);
+  assert.equal(restartedStatus.json?.ready, true);
+  assert.equal(restartedStatus.json?.supervisorAlive, true);
+  assertNoSecretLeak(restartedStatus);
+
+  const rawStatusFinal = fs.readFileSync(statusPath, 'utf8');
+  const rawLogFinal = fs.readFileSync(path.join(f.root, 'logs', 'supervisor.log'), 'utf8');
+  assert.equal(rawStatusFinal.includes(primaryToken), false);
+  assert.equal(rawStatusFinal.includes(personalToken), false);
+  assert.equal(rawLogFinal.includes(primaryToken), false);
+  assert.equal(rawLogFinal.includes(personalToken), false);
+
+  // On POSIX, also verify real SIGTERM graceful stop marks raw status.json and --status roles ok:false/ready:false.
+  if (process.platform !== 'win32') {
+    supRestart.child.kill('SIGTERM');
+    assert.equal(await waitForExit(supRestart.child, 8000), 0);
+    assert.equal(isPidAlive(primaryPid), true);
+    assert.equal(isPidAlive(personalPid), true);
+
+    const rawStopped = JSON.parse(fs.readFileSync(statusPath, 'utf8'));
+    assert.equal(rawStopped.reason, 'supervisor_stopped');
+    assert.equal(rawStopped.ok, false);
+    assert.equal(rawStopped.ready, false);
+    assert.equal(rawStopped.roles?.primary?.ok, false);
+    assert.equal(rawStopped.roles?.primary?.ready, false);
+    assert.equal(rawStopped.roles?.primary?.pid, primaryPid);
+    assert.equal(rawStopped.roles?.personal?.ok, false);
+    assert.equal(rawStopped.roles?.personal?.ready, false);
+    assert.equal(rawStopped.roles?.personal?.pid, personalPid);
+
+    const cliStopped = await runCli([f.root, '--status'], f.env, 5000);
+    assert.equal(cliStopped.code, 1);
+    assert.equal(cliStopped.json?.reason, 'supervisor_stopped');
+    assert.equal(cliStopped.json?.ok, false);
+    assert.equal(cliStopped.json?.ready, false);
+    assert.equal(cliStopped.json?.supervisorAlive, false);
+    assert.equal(cliStopped.json?.roles?.primary?.ok, false);
+    assert.equal(cliStopped.json?.roles?.primary?.ready, false);
+    assert.equal(cliStopped.json?.roles?.primary?.pid, primaryPid);
+    assert.equal(cliStopped.json?.roles?.personal?.ok, false);
+    assert.equal(cliStopped.json?.roles?.personal?.ready, false);
+    assert.equal(cliStopped.json?.roles?.personal?.pid, personalPid);
+  }
 });
 
 test('verifyOfflineDbIdentity WAL recovery uses lstat, mode=rw URI without creation, query_only, and preserves locked and missing/invalid ID semantics', async (t) => {

@@ -16,6 +16,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -23,6 +24,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const ROLES = ['primary', 'personal'];
 const VALID_MODES = new Set(['auto', 'work', 'chat', 'off']);
 const STATUS_SCHEMA = 'pm-supervisor-status.v1';
+const PROBE_SCHEMA = 'pm-supervisor-probe.v1';
+const MAX_PROBE_BYTES = 1024;
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT_DIR = path.resolve(SCRIPT_DIR, '..');
@@ -56,6 +59,7 @@ function getRuntimeOptions() {
   const stableResetMs = parseIntEnv('PM_SUPERVISOR_STABLE_RESET_MS', 30_000, 500, 300_000);
   const startupTimeoutMs = parseIntEnv('PM_SUPERVISOR_STARTUP_TIMEOUT_MS', 20_000, 2000, 120_000);
   const healthTimeoutMs = parseIntEnv('PM_SUPERVISOR_HEALTH_TIMEOUT_MS', 2000, 300, 15_000);
+  const probeTimeoutMs = parseIntEnv('PM_SUPERVISOR_PROBE_TIMEOUT_MS', 1000, 100, 5000);
   const defaultStatusTtlMs = Math.max(15_000, pollIntervalMs * 5);
   const statusTtlMs = parseIntEnv('PM_SUPERVISOR_STATUS_TTL_MS', defaultStatusTtlMs, 500, 300_000);
   const maxLogBytes = parseIntEnv('PM_SUPERVISOR_MAX_LOG_BYTES', 256 * 1024, 4096, 10 * 1024 * 1024);
@@ -68,6 +72,7 @@ function getRuntimeOptions() {
     stableResetMs,
     startupTimeoutMs,
     healthTimeoutMs,
+    probeTimeoutMs,
     statusTtlMs,
     maxLogBytes,
   };
@@ -1164,22 +1169,439 @@ function checkCompetingLock(spec, ownTrackedPid) {
   }
 }
 
-async function acquireSingletonLock(root) {
-  const canon = canonicalPath(root);
-  const hash = crypto.createHash('sha256').update(canon).digest('hex').slice(0, 32);
+function computeRootHash(root) {
+  return crypto.createHash('sha256').update(canonicalPath(root)).digest('hex');
+}
 
-  if (process.platform === 'win32') {
-    const pipePath = `\\\\.\\pipe\\agy-pm-supervisor-${hash}`;
-    return new Promise((resolve) => {
-      const server = net.createServer((socket) => {
+function getWindowsPipePath(rootOrHash, { isHash = false } = {}) {
+  const hash = isHash ? String(rootOrHash).slice(0, 32) : computeRootHash(rootOrHash).slice(0, 32);
+  return `\\\\.\\pipe\\agy-pm-supervisor-${hash}`;
+}
+
+function makePosixProbeBasename(rootHash, instanceId) {
+  const instTag = crypto.createHash('sha256').update(String(instanceId)).digest('hex').slice(0, 12);
+  return `pms-${String(rootHash).slice(0, 16)}-${instTag}.sock`;
+}
+
+function resolvePosixProbeDir() {
+  const uid = typeof process.getuid === 'function' ? String(process.getuid()) : 'user';
+  const dirName = `pm-sup-${uid}`;
+  const rawBases = [];
+  const tmp = os.tmpdir();
+  if (typeof tmp === 'string' && tmp.trim() && path.isAbsolute(tmp.trim())) {
+    rawBases.push(tmp.trim());
+  }
+  rawBases.push('/tmp');
+
+  const seenBases = new Set();
+  const realBases = [];
+  for (const base of rawBases) {
+    let resolved;
+    try {
+      resolved = fs.realpathSync.native(base);
+    } catch {
+      continue;
+    }
+    if (seenBases.has(resolved)) continue;
+    seenBases.add(resolved);
+    realBases.push(resolved);
+  }
+
+  for (const base of realBases) {
+    const dir = path.join(base, dirName);
+    // Keep "<dir>/pms-<16>-<12>.sock" within BSD/macOS 104-byte sun_path limit.
+    if (Buffer.byteLength(dir, 'utf8') + 1 + 38 > 100) continue;
+    try {
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const st = fs.lstatSync(dir);
+      if (st.isSymbolicLink() || !st.isDirectory()) continue;
+      if (typeof process.getuid === 'function' && st.uid !== process.getuid()) continue;
+      try {
+        fs.chmodSync(dir, 0o700);
+      } catch {
+        // ignore chmod failure on non-standard fs
+      }
+      return dir;
+    } catch {
+      continue;
+    }
+  }
+
+  for (const base of realBases) {
+    if (Buffer.byteLength(base, 'utf8') + 1 + 38 > 100) continue;
+    try {
+      const st = fs.lstatSync(base);
+      if (!st.isSymbolicLink() && st.isDirectory()) return base;
+    } catch {
+      continue;
+    }
+  }
+  return null;
+}
+
+function unlinkPosixProbeSafe(socketPath) {
+  if (typeof socketPath !== 'string' || !socketPath) return;
+  try {
+    const st = fs.lstatSync(socketPath);
+    if (!st.isSymbolicLink() && st.isSocket()) {
+      if (typeof process.getuid !== 'function' || st.uid === process.getuid()) {
+        fs.unlinkSync(socketPath);
+      }
+    }
+  } catch {
+    // ignore ENOENT or race
+  }
+}
+
+function cleanupStalePosixProbes(probeDir, rootHash, keepBasename) {
+  const prefix = `pms-${String(rootHash).slice(0, 16)}-`;
+  try {
+    for (const name of fs.readdirSync(probeDir)) {
+      if (name === keepBasename) continue;
+      if (!name.startsWith(prefix) || !name.endsWith('.sock')) continue;
+      unlinkPosixProbeSafe(path.join(probeDir, name));
+    }
+  } catch {
+    // never fail startup on stale probe cleanup
+  }
+}
+
+function validatePosixProbePath(probePath, rootHash, instanceId) {
+  if (typeof probePath !== 'string' || !probePath.trim()) {
+    return { ok: false, reason: 'missing_probe_path' };
+  }
+  if (probePath !== probePath.trim() || /[\x00-\x1f\x7f]/.test(probePath)) {
+    return { ok: false, reason: 'invalid_probe_path' };
+  }
+  if (!path.isAbsolute(probePath) || Buffer.byteLength(probePath, 'utf8') > 103) {
+    return { ok: false, reason: 'invalid_probe_path' };
+  }
+  const expectedBase = makePosixProbeBasename(rootHash, instanceId);
+  if (path.basename(probePath) !== expectedBase) {
+    return { ok: false, reason: 'probe_path_mismatch' };
+  }
+  let st;
+  try {
+    st = fs.lstatSync(probePath);
+  } catch (err) {
+    return { ok: false, reason: err?.code === 'ENOENT' ? 'probe_unreachable' : 'probe_stat_error' };
+  }
+  if (st.isSymbolicLink() || !st.isSocket()) {
+    return { ok: false, reason: 'invalid_probe_socket' };
+  }
+  if (typeof process.getuid === 'function' && st.uid !== process.getuid()) {
+    return { ok: false, reason: 'probe_owner_mismatch' };
+  }
+  return { ok: true, path: probePath };
+}
+
+function buildProbePayloadBuffer(instance) {
+  return Buffer.from(
+    `${JSON.stringify({
+      schema: PROBE_SCHEMA,
+      pid: instance.pid,
+      startedAtMs: instance.startedAtMs,
+      instanceId: instance.instanceId,
+      rootHash: instance.rootHash,
+    })}\n`,
+    'utf8',
+  );
+}
+
+function createProbeNetServer(instance) {
+  const payload = buildProbePayloadBuffer(instance);
+  const activeSockets = new Set();
+  const server = net.createServer((socket) => {
+    if (activeSockets.size >= 64) {
+      try {
         socket.destroy();
-      });
-      const onErr = (err) => {
+      } catch {
+        // ignore
+      }
+      return;
+    }
+    activeSockets.add(socket);
+    let rxBytes = 0;
+    socket.once('close', () => activeSockets.delete(socket));
+    socket.on('error', () => {
+      try {
+        socket.destroy();
+      } catch {
+        // ignore
+      }
+    });
+    socket.on('data', (chunk) => {
+      rxBytes += chunk.length;
+      if (rxBytes > 256) {
         try {
-          server.close();
+          socket.destroy();
         } catch {
           // ignore
         }
+      }
+    });
+    socket.setTimeout(500, () => {
+      try {
+        socket.destroy();
+      } catch {
+        // ignore
+      }
+    });
+    try {
+      socket.end(payload);
+    } catch {
+      try {
+        socket.destroy();
+      } catch {
+        // ignore
+      }
+    }
+  });
+
+  function closeAll() {
+    for (const sock of activeSockets) {
+      try {
+        sock.destroy();
+      } catch {
+        // ignore
+      }
+    }
+    activeSockets.clear();
+    try {
+      server.close();
+    } catch {
+      // ignore
+    }
+  }
+
+  return { server, closeAll };
+}
+
+function probeSupervisorEndpointOnce(endpointPath, timeoutMs) {
+  return new Promise((resolve) => {
+    let settled = false;
+    let socket = null;
+    let timer = null;
+    const chunks = [];
+    let totalBytes = 0;
+
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (socket) {
+        try {
+          socket.removeAllListeners();
+          socket.on('error', () => {});
+          socket.destroy();
+        } catch {
+          // ignore
+        }
+        socket = null;
+      }
+      resolve(result);
+    };
+
+    const tryParseBuffer = () => {
+      const text = Buffer.concat(chunks).toString('utf8');
+      const nlIdx = text.indexOf('\n');
+      const line = (nlIdx >= 0 ? text.slice(0, nlIdx) : text).trim();
+      if (!line) return { ok: false, reason: 'probe_empty' };
+      try {
+        const parsed = JSON.parse(line);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          return { ok: false, reason: 'probe_invalid' };
+        }
+        return { ok: true, data: parsed };
+      } catch {
+        return { ok: false, reason: 'probe_invalid' };
+      }
+    };
+
+    timer = setTimeout(() => {
+      finish({ ok: false, reason: 'probe_timeout' });
+    }, timeoutMs);
+    timer.unref?.();
+
+    try {
+      socket = net.createConnection({ path: endpointPath });
+    } catch (err) {
+      finish({ ok: false, reason: 'probe_connect_error', code: err?.code || null });
+      return;
+    }
+
+    socket.on('data', (chunk) => {
+      totalBytes += chunk.length;
+      if (totalBytes > MAX_PROBE_BYTES) {
+        finish({ ok: false, reason: 'probe_too_large' });
+        return;
+      }
+      chunks.push(chunk);
+      if (chunk.includes(0x0a)) {
+        finish(tryParseBuffer());
+      }
+    });
+
+    socket.once('end', () => {
+      finish(tryParseBuffer());
+    });
+
+    socket.once('error', (err) => {
+      if (chunks.length > 0) {
+        const parsed = tryParseBuffer();
+        if (parsed.ok) {
+          finish(parsed);
+          return;
+        }
+      }
+      const code = err?.code || null;
+      if (code === 'ENOENT' || code === 'ECONNREFUSED') {
+        finish({ ok: false, reason: 'probe_unreachable', code });
+        return;
+      }
+      if (code === 'EBUSY' || code === 'EAGAIN') {
+        finish({ ok: false, reason: 'probe_busy', code, retryable: true });
+        return;
+      }
+      finish({
+        ok: false,
+        reason: 'probe_error',
+        code,
+        retryable: code === 'EPIPE' || code === 'ECONNRESET',
+      });
+    });
+
+    socket.once('close', () => {
+      if (!settled) {
+        finish(tryParseBuffer());
+      }
+    });
+  });
+}
+
+async function probeSupervisorEndpoint(endpointPath, timeoutMs = 1000) {
+  const effectiveTimeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 1000;
+  const deadline = Date.now() + effectiveTimeout;
+  let lastResult = { ok: false, reason: 'probe_timeout' };
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return { ok: false, reason: 'probe_timeout' };
+    const res = await probeSupervisorEndpointOnce(endpointPath, remaining);
+    if (res.ok || !res.retryable) return res;
+    lastResult = res;
+    const waitMs = Math.min(35 * (attempt + 1), deadline - Date.now());
+    if (waitMs <= 0) break;
+    await new Promise((r) => setTimeout(r, waitMs));
+  }
+  return lastResult;
+}
+
+async function verifyLiveSupervisor(root, status, opts) {
+  const supervisorPid =
+    Number.isInteger(status.supervisorPid) && status.supervisorPid > 0 ? status.supervisorPid : null;
+  if (supervisorPid === null) {
+    return { alive: false, reason: 'missing_supervisor_pid' };
+  }
+
+  if (
+    typeof status.root !== 'string' ||
+    status.root.trim() === '' ||
+    canonicalPath(status.root) !== canonicalPath(root)
+  ) {
+    return { alive: false, reason: 'root_mismatch' };
+  }
+
+  const startedAtMs =
+    Number.isSafeInteger(status.startedAtMs) && status.startedAtMs > 0 ? status.startedAtMs : null;
+  if (startedAtMs === null) {
+    return { alive: false, reason: 'missing_started_at' };
+  }
+  if (predatesBoot(startedAtMs)) {
+    return { alive: false, reason: 'predates_boot' };
+  }
+  if (Object.hasOwn(status, 'startedAt') && status.startedAt !== null && status.startedAt !== undefined) {
+    if (typeof status.startedAt !== 'string' || !status.startedAt.trim()) {
+      return { alive: false, reason: 'started_at_mismatch' };
+    }
+    const parsedStartedAt = Date.parse(status.startedAt);
+    if (!Number.isFinite(parsedStartedAt) || parsedStartedAt !== startedAtMs) {
+      return { alive: false, reason: 'started_at_mismatch' };
+    }
+  }
+
+  const instanceId =
+    isValidIdentifier(status.supervisorInstanceId) &&
+    status.supervisorInstanceId.length >= 16 &&
+    status.supervisorInstanceId.length <= 128
+      ? status.supervisorInstanceId
+      : null;
+  if (instanceId === null) {
+    return { alive: false, reason: 'missing_instance_id' };
+  }
+
+  if (!isPidAlive(supervisorPid)) {
+    return { alive: false, reason: 'pid_dead' };
+  }
+
+  const expectedRootHash = computeRootHash(root);
+  let endpointPath;
+  if (process.platform === 'win32') {
+    endpointPath = getWindowsPipePath(expectedRootHash, { isHash: true });
+  } else {
+    const pathCheck = validatePosixProbePath(status.supervisorProbe, expectedRootHash, instanceId);
+    if (!pathCheck.ok) {
+      return { alive: false, reason: pathCheck.reason };
+    }
+    endpointPath = pathCheck.path;
+  }
+
+  const probe = await probeSupervisorEndpoint(endpointPath, opts?.probeTimeoutMs ?? 1000);
+  if (!probe.ok) {
+    return { alive: false, reason: probe.reason };
+  }
+
+  const resp = probe.data;
+  if (resp.schema !== PROBE_SCHEMA) {
+    return { alive: false, reason: 'probe_schema_mismatch' };
+  }
+  if (!Number.isSafeInteger(resp.pid) || resp.pid !== supervisorPid || !isPidAlive(resp.pid)) {
+    return { alive: false, reason: 'pid_mismatch' };
+  }
+  if (
+    !Number.isSafeInteger(resp.startedAtMs) ||
+    resp.startedAtMs !== startedAtMs ||
+    predatesBoot(resp.startedAtMs)
+  ) {
+    return { alive: false, reason: 'started_at_mismatch' };
+  }
+  if (typeof resp.instanceId !== 'string' || resp.instanceId !== instanceId) {
+    return { alive: false, reason: 'instance_id_mismatch' };
+  }
+  if (typeof resp.rootHash !== 'string' || resp.rootHash !== expectedRootHash) {
+    return { alive: false, reason: 'root_mismatch' };
+  }
+
+  return { alive: true, reason: 'ok' };
+}
+
+async function acquireSingletonLock(root, instance = null) {
+  const rootHash = instance?.rootHash || computeRootHash(root);
+  const probeInstance = {
+    pid: Number.isSafeInteger(instance?.pid) ? instance.pid : process.pid,
+    startedAtMs: Number.isSafeInteger(instance?.startedAtMs) ? instance.startedAtMs : Date.now(),
+    instanceId: isValidIdentifier(instance?.instanceId) ? instance.instanceId : crypto.randomUUID(),
+    rootHash,
+  };
+
+  if (process.platform === 'win32') {
+    const pipePath = getWindowsPipePath(rootHash, { isHash: true });
+    return new Promise((resolve) => {
+      const { server, closeAll } = createProbeNetServer(probeInstance);
+      const onErr = (err) => {
+        closeAll();
         resolve({
           ok: false,
           reason: err?.code === 'EADDRINUSE' ? 'singleton_locked' : 'singleton_error',
@@ -1191,22 +1613,23 @@ async function acquireSingletonLock(root) {
         server.on('error', () => {
           // keep running; never crash on transient pipe errors
         });
+        let released = false;
         resolve({
           ok: true,
           kind: 'named_pipe',
+          probePath: null,
           release() {
-            try {
-              server.close();
-            } catch {
-              // ignore
-            }
+            if (released) return;
+            released = true;
+            closeAll();
           },
         });
       });
     });
   }
 
-  // POSIX fallback: SQLite BEGIN IMMEDIATE exclusive lock (auto-released by kernel on crash).
+  // POSIX fallback: SQLite BEGIN IMMEDIATE exclusive lock (auto-released by kernel on crash),
+  // paired with a per-instance isolated Unix domain socket for fast liveness probes.
   const lockDbPath = path.join(root, '.supervisor.lock.sqlite');
   let db = null;
   try {
@@ -1214,22 +1637,6 @@ async function acquireSingletonLock(root) {
     db.exec('PRAGMA busy_timeout = 0; PRAGMA locking_mode = EXCLUSIVE;');
     db.exec('BEGIN IMMEDIATE; CREATE TABLE IF NOT EXISTS lock_holder(id INTEGER PRIMARY KEY, pid INTEGER);');
     db.prepare('INSERT OR REPLACE INTO lock_holder VALUES(1, ?)').run(process.pid);
-    return {
-      ok: true,
-      kind: 'sqlite_immediate',
-      release() {
-        try {
-          db.exec('COMMIT');
-        } catch {
-          // ignore
-        }
-        try {
-          db.close();
-        } catch {
-          // ignore
-        }
-      },
-    };
   } catch (err) {
     try {
       db?.close();
@@ -1242,6 +1649,86 @@ async function acquireSingletonLock(root) {
       reason: /locked|busy/i.test(msg) ? 'singleton_locked' : 'singleton_error',
     };
   }
+
+  const releaseDb = () => {
+    try {
+      db.exec('COMMIT');
+    } catch {
+      // ignore
+    }
+    try {
+      db.close();
+    } catch {
+      // ignore
+    }
+  };
+
+  const probeDir = resolvePosixProbeDir();
+  if (!probeDir) {
+    releaseDb();
+    return { ok: false, reason: 'singleton_probe_dir_error' };
+  }
+
+  const probeBasename = makePosixProbeBasename(rootHash, probeInstance.instanceId);
+  const probePath = path.join(probeDir, probeBasename);
+  if (Buffer.byteLength(probePath, 'utf8') > 103) {
+    releaseDb();
+    return { ok: false, reason: 'singleton_probe_path_too_long' };
+  }
+
+  try {
+    fs.lstatSync(probePath);
+    releaseDb();
+    return { ok: false, reason: 'singleton_probe_collision' };
+  } catch (err) {
+    if (err?.code !== 'ENOENT') {
+      releaseDb();
+      return { ok: false, reason: 'singleton_probe_error' };
+    }
+  }
+
+  cleanupStalePosixProbes(probeDir, rootHash, probeBasename);
+
+  const probeResult = await new Promise((resolve) => {
+    const { server, closeAll } = createProbeNetServer(probeInstance);
+    const onErr = () => {
+      closeAll();
+      resolve({ ok: false, reason: 'singleton_probe_listen_error' });
+    };
+    server.once('error', onErr);
+    server.listen(probePath, () => {
+      server.off('error', onErr);
+      server.on('error', () => {
+        // keep running; never crash on transient socket errors
+      });
+      try {
+        fs.chmodSync(probePath, 0o600);
+      } catch {
+        // ignore chmod failure on non-standard fs
+      }
+      resolve({ ok: true, closeAll });
+    });
+  });
+
+  if (!probeResult.ok) {
+    unlinkPosixProbeSafe(probePath);
+    releaseDb();
+    return { ok: false, reason: probeResult.reason };
+  }
+
+  let released = false;
+  return {
+    ok: true,
+    kind: 'sqlite_immediate',
+    probePath,
+    release() {
+      if (released) return;
+      released = true;
+      probeResult.closeAll();
+      unlinkPosixProbeSafe(probePath);
+      releaseDb();
+    },
+  };
 }
 
 function buildIsolatedChildEnv(spec) {
@@ -1361,6 +1848,7 @@ async function runStatusConsumer(root, opts, ttlOverrideMs) {
   const read = readJsonFileSafe(statusPath);
 
   if (!read.ok) {
+    const missingReason = read.reason === 'missing' ? 'status_missing' : 'status_invalid';
     const out = {
       schema: STATUS_SCHEMA,
       mode: 'status',
@@ -1373,9 +1861,11 @@ async function runStatusConsumer(root, opts, ttlOverrideMs) {
       paused: pausedMarker,
       supervisorPid: null,
       supervisorAlive: false,
+      supervisorInstanceId: null,
+      supervisorCheckReason: missingReason,
       ageMs: null,
       ttlMs: ttlOverrideMs ?? opts.statusTtlMs,
-      reason: read.reason === 'missing' ? 'status_missing' : 'status_invalid',
+      reason: missingReason,
       roles: null,
     };
     process.stdout.write(`${JSON.stringify(out, null, 2)}\n`);
@@ -1400,12 +1890,11 @@ async function runStatusConsumer(root, opts, ttlOverrideMs) {
 
   const supervisorPid =
     Number.isInteger(status.supervisorPid) && status.supervisorPid > 0 ? status.supervisorPid : null;
-  const supervisorAlive = supervisorPid !== null && !predatesBoot(status.startedAtMs) && isPidAlive(supervisorPid);
   const paused = pausedMarker || status.paused === true;
   const statusStopped = status.reason === 'supervisor_stopped';
   const rootMismatch =
-    typeof status.root === 'string' &&
-    status.root.trim() !== '' &&
+    typeof status.root !== 'string' ||
+    status.root.trim() === '' ||
     canonicalPath(status.root) !== canonicalPath(root);
 
   const { pins, specs } = validateBothRolesDetailed(root);
@@ -1436,6 +1925,28 @@ async function runStatusConsumer(root, opts, ttlOverrideMs) {
     const spec = specs[roleName];
     const snapshotPidAlive = snap.pid !== null && isPidAlive(snap.pid);
     snap.pidAlive = snapshotPidAlive;
+
+    if (paused || statusStopped) {
+      const inactiveReason = !spec.ok
+        ? spec.reason
+        : snap.reason &&
+            snap.reason !== 'healthy' &&
+            snap.reason !== 'ok' &&
+            snap.reason !== 'ready' &&
+            snap.reason !== 'unknown'
+          ? snap.reason
+          : statusStopped
+            ? 'supervisor_stopped'
+            : 'paused';
+      return {
+        ...snap,
+        state: 'offline',
+        ok: false,
+        ready: false,
+        healthOk: false,
+        reason: inactiveReason,
+      };
+    }
 
     if (!spec.ok) {
       return {
@@ -1534,10 +2045,12 @@ async function runStatusConsumer(root, opts, ttlOverrideMs) {
     };
   };
 
-  const [primary, personal] = await Promise.all([
+  const [supervisorCheck, primary, personal] = await Promise.all([
+    verifyLiveSupervisor(root, status, opts),
     evaluateRole('primary'),
     evaluateRole('personal'),
   ]);
+  const supervisorAlive = supervisorCheck.alive;
   const roles = { primary, personal };
   const rolesOk = roles.primary.ok === true && roles.personal.ok === true;
 
@@ -1574,6 +2087,9 @@ async function runStatusConsumer(root, opts, ttlOverrideMs) {
     heartbeatSeq: Number.isInteger(status.heartbeatSeq) ? status.heartbeatSeq : 0,
     supervisorPid,
     supervisorAlive,
+    supervisorInstanceId:
+      isValidIdentifier(status.supervisorInstanceId) ? status.supervisorInstanceId : null,
+    supervisorCheckReason: supervisorCheck.reason,
     paused,
     stale,
     ageMs,
@@ -1676,11 +2192,38 @@ function applyCrashBackoff(state, opts, code, signal, nowMs) {
   }
 }
 
+function normalizeInactiveRoleStatus(roleStatus, inactiveReason) {
+  if (!roleStatus || typeof roleStatus !== 'object') {
+    return {
+      state: 'offline',
+      ok: false,
+      ready: false,
+      reason: inactiveReason,
+    };
+  }
+  const existingReason = typeof roleStatus.reason === 'string' ? roleStatus.reason.trim() : '';
+  const keepReason =
+    existingReason &&
+    existingReason !== 'healthy' &&
+    existingReason !== 'ok' &&
+    existingReason !== 'ready' &&
+    existingReason !== 'unknown';
+  return {
+    ...roleStatus,
+    state: 'offline',
+    ok: false,
+    ready: false,
+    reason: keepReason ? existingReason : inactiveReason,
+  };
+}
+
 function buildSupervisorStatusPayload({
   root,
   supervisorPid,
   startedAt,
   startedAtMs,
+  supervisorInstanceId = null,
+  supervisorProbe = null,
   nowMs = Date.now(),
   heartbeatSeq,
   ttlMs,
@@ -1691,12 +2234,18 @@ function buildSupervisorStatusPayload({
 }) {
   const nowIso = new Date(nowMs).toISOString();
   const isStopped = Boolean(stopped) || reasonOverride === 'supervisor_stopped';
-  const primary = roles.primary;
-  const personal = roles.personal;
-  const allOk = !paused && !isStopped && primary.state === 'ok' && personal.state === 'ok';
+  const isPausedState = Boolean(paused) || reasonOverride === 'paused';
+  const inactiveReason = isStopped ? 'supervisor_stopped' : isPausedState ? 'paused' : null;
+  const primary = inactiveReason
+    ? normalizeInactiveRoleStatus(roles.primary, inactiveReason)
+    : roles.primary;
+  const personal = inactiveReason
+    ? normalizeInactiveRoleStatus(roles.personal, inactiveReason)
+    : roles.personal;
+  const allOk = !isPausedState && !isStopped && primary.state === 'ok' && personal.state === 'ok';
   const reason =
     reasonOverride ||
-    (isStopped ? 'supervisor_stopped' : paused ? 'paused' : allOk ? 'ready' : 'role_offline');
+    (isStopped ? 'supervisor_stopped' : isPausedState ? 'paused' : allOk ? 'ready' : 'role_offline');
 
   return {
     schema: STATUS_SCHEMA,
@@ -1704,13 +2253,15 @@ function buildSupervisorStatusPayload({
     supervisorPid,
     startedAt,
     startedAtMs,
+    ...(isValidIdentifier(supervisorInstanceId) ? { supervisorInstanceId } : {}),
+    ...(typeof supervisorProbe === 'string' && supervisorProbe.trim() ? { supervisorProbe } : {}),
     updatedAt: nowIso,
     updatedAtMs: nowMs,
     heartbeatAt: nowIso,
     heartbeatAtMs: nowMs,
     heartbeatSeq,
     ttlMs,
-    paused: Boolean(paused),
+    paused: isPausedState,
     ok: allOk,
     ready: allOk,
     reason,
@@ -1728,7 +2279,17 @@ async function runSupervisor(root, opts) {
     return;
   }
 
-  const lock = await acquireSingletonLock(root);
+  const startedAtMs = Date.now();
+  const startedAt = new Date(startedAtMs).toISOString();
+  const supervisorInstanceId = crypto.randomUUID();
+  const rootHash = computeRootHash(root);
+
+  const lock = await acquireSingletonLock(root, {
+    pid: process.pid,
+    startedAtMs,
+    instanceId: supervisorInstanceId,
+    rootHash,
+  });
   if (!lock.ok) {
     process.stderr.write(
       `[pm-supervisor] ${lock.reason}: another supervisor instance is active for this root\n`,
@@ -1739,8 +2300,6 @@ async function runSupervisor(root, opts) {
 
   const logger = createBoundedLogger(root, opts.maxLogBytes);
   const statusPath = path.join(root, 'status.json');
-  const startedAtMs = Date.now();
-  const startedAt = new Date(startedAtMs).toISOString();
   let heartbeatSeq = 0;
   let stopping = false;
   let wakeSleep = null;
@@ -1778,6 +2337,8 @@ async function runSupervisor(root, opts) {
       supervisorPid: process.pid,
       startedAt,
       startedAtMs,
+      supervisorInstanceId,
+      supervisorProbe: lock.probePath || null,
       heartbeatSeq,
       ttlMs: opts.statusTtlMs,
       paused,
@@ -2264,6 +2825,7 @@ async function main() {
 }
 
 export const __internal = {
+  PROBE_SCHEMA,
   toSqliteRwUri,
   readIdentityPins,
   validateRoleSpec,
@@ -2273,6 +2835,13 @@ export const __internal = {
   buildSupervisorStatusPayload,
   buildIsolatedChildEnv,
   probeRoleDaemon,
+  computeRootHash,
+  getWindowsPipePath,
+  makePosixProbeBasename,
+  validatePosixProbePath,
+  acquireSingletonLock,
+  probeSupervisorEndpoint,
+  verifyLiveSupervisor,
 };
 
 const isMain =
