@@ -128,9 +128,9 @@ async function runDaemon() {
     if (managed) {
       assertManagedDaemonConfig(cfg);
     } else {
-      fs.mkdirSync(cfg.dshMemoryDir, { recursive: true });
+      fs.mkdirSync(cfg.memoryDir, { recursive: true });
     }
-    const lockFile = cfg._lockFile || path.join(cfg.dshMemoryDir, 'agy-prime-memory-daemon.lock');
+    const lockFile = cfg._lockFile || path.join(cfg.memoryDir, 'agy-prime-memory-daemon.lock');
 
     // Fast path: an active healthy daemon is already serving.
     // Managed daemons are never stopped/restarted due to differing codeVersion.

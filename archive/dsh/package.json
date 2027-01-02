@@ -1,0 +1,30 @@
+{
+  "name": "agy-prime-memory-dsh-archive",
+  "version": "0.3.0-dsh-archive.1",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "description": "Frozen offline DSH migration, rollback, Jarvis rebind, and legacy verification archive.",
+  "engines": {
+    "node": ">=22.16.0"
+  },
+  "archiveProvenance": {
+    "sourceCommit": "263f57bc9e4b6b1d0b6b748472a29dfa9c92967a",
+    "sourceBranch": "local/independent-only",
+    "scope": "Frozen offline migration/rollback/rebind toolkit and legacy DSH tests; zero dependency on active src/.",
+    "autoInstall": false,
+    "autoService": false
+  },
+  "scripts": {
+    "migrate": "node ./scripts/migrate.mjs",
+    "core": "node ./scripts/core.mjs",
+    "verify:manifest": "node ./scripts/verify-archive.mjs",
+    "test:migration": "node --test ./test/verify-migration.mjs",
+    "test:sessions": "node --import ./src/esm-shim-register.mjs ./test/verify-sessions.mjs",
+    "test:lifecycle": "node --test ./test/verify-lifecycle.mjs",
+    "test:legacy": "node --import ./src/esm-shim-register.mjs ./test/verify.mjs",
+    "test:app": "node --import ./src/esm-shim-register.mjs ./test/verify-app.mjs",
+    "test:external": "node ./test/verify-external-api.mjs",
+    "test:singleton": "node ./test/verify-jarvis-singleton.mjs"
+  }
+}

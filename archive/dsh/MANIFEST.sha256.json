@@ -1,0 +1,499 @@
+{
+  "schema": "pm-dsh-archive-manifest.v1",
+  "sourceCommit": "263f57bc9e4b6b1d0b6b748472a29dfa9c92967a",
+  "sourceBranch": "local/independent-only",
+  "nodeMin": ">=22.16.0",
+  "keptInActiveTreeNote": {
+    "src/esm-shim-register.mjs": "Retained in active tree as a no-op compatibility shim.",
+    "test/verify-soul.mjs": "Screened and retained in active tree (independent Soul test, zero DSH dependency)."
+  },
+  "removedFromActiveTree": [
+    {
+      "path": "src/engine.mjs",
+      "gitBlobSha1": "ae73a826662599bfd8eb87b4773e681633ca45e7",
+      "sha256": "2ee4f75b5f81ad9ed384b6358a481f9eb23bdc06bda7a99c372f8282b13cd51e"
+    },
+    {
+      "path": "src/runtime-setup.mjs",
+      "gitBlobSha1": "045d008bf04c393851cd63ca84f88b577f6121b7",
+      "sha256": "59aa5a9e663cafca36e51318e56e2c3c419f63f7d91eb773d911acc7524528e9"
+    },
+    {
+      "path": "src/esm-shim.mjs",
+      "gitBlobSha1": "58f3cd4525cd282585246dde8ea9590455f13b6e",
+      "sha256": "959b921e76ee7508f992fd745e30841f3bfb982b7a6605f0a2958bd133323f56"
+    },
+    {
+      "path": "src/legacy-roundtrip.mjs",
+      "gitBlobSha1": "cedbe804ffc349f070b2bf6ebe132e6e8e729118",
+      "sha256": "77bfbaf337bab496574bef4116775ec4a35569e4a786334f0d574674bd3671a6"
+    },
+    {
+      "path": "src/session-index.mjs",
+      "gitBlobSha1": "4d7159d33e22549df6fcb13a76d74e1e168ebd25",
+      "sha256": "740ec6a2fbaf0bb5d314f85437207fffe4ba2cca34d8b5888f3bc65188662f7b"
+    },
+    {
+      "path": "src/core-migrate.mjs",
+      "gitBlobSha1": "0faa0dc2c98130524bbed23488a763229b25f4bf",
+      "sha256": "3f63954e136a665afd0ebd54867c04e874ad53feba6468fca59e1856a4acb6a9"
+    },
+    {
+      "path": "src/recall-trace.mjs",
+      "gitBlobSha1": "335d13272e0f6cfa14ba331dc68f6cc369180f63",
+      "sha256": "60afbfd4bbbbcdc48ad0407dc9a6bab71da4ec0851e9af198904e2a0d5b1ae6c"
+    },
+    {
+      "path": "src/scoped-runner.mjs",
+      "gitBlobSha1": "feb3d525db0092dfd58bf4871c1be0ea74fdb8e0",
+      "sha256": "caed8cf9658307c1f6d665e3688618e312bff031ba9291ad10fae850c730ba07"
+    },
+    {
+      "path": "src/distill-dispatch.mjs",
+      "gitBlobSha1": "dd672c56ba8e9ecec079efeb20b13e49a5022b09",
+      "sha256": "c240db5c17ab331cb64d89347372bb1b5f6e7e0801626a4d20991de33840e2f9"
+    },
+    {
+      "path": "src/memory-lifecycle.mjs",
+      "gitBlobSha1": "a559a4c3556a5ad35050721e2978726101b87067",
+      "sha256": "567ece533e30e2017c99b12f9b4cc84dc17c14b144f9a00b2df6935624b2f678"
+    },
+    {
+      "path": "scripts/migrate.mjs",
+      "gitBlobSha1": "6a2a6dcd3a3cca0d9a739ab43969b90c681b0269",
+      "sha256": "74d24d13609e2b6464064fdc0a0767e747516d825e8c62eb9d90044cd364d19d"
+    },
+    {
+      "path": "scripts/rebind-jarvis.mjs",
+      "gitBlobSha1": "525541e8c1b28e99df2122494d63e9de8f284dd3",
+      "sha256": "e3ae8bfc9f2a7cf3cb8a480f2c1dbd510a2b9d81e2fbfd6ce622610ba297bed1"
+    },
+    {
+      "path": "scripts/setup-legacy.mjs",
+      "gitBlobSha1": "41556363abdcfcd9f376aacee573c9e3e89ddb84",
+      "sha256": "5e4c3b1ac6cf0bde297d3c89d17407a90e042e93db885bd3c4f9837061b4fe84"
+    },
+    {
+      "path": "test/verify.mjs",
+      "gitBlobSha1": "63a8169d442c7f751c28b2ff1b7a005872f45524",
+      "sha256": "c3eb06cd64a1dc8d96e8c9c791fb20380ddfa86bb6e151660195caec77de474d"
+    },
+    {
+      "path": "test/verify-lifecycle.mjs",
+      "gitBlobSha1": "66c5388eff9ed54bbc20d0db42d7076ea135b6a9",
+      "sha256": "5a2f0eebaea79382909c105b910a3bf84a7b06cb6bb6d5264dbc3e361fee5665"
+    },
+    {
+      "path": "test/verify-sessions.mjs",
+      "gitBlobSha1": "b02815f7457f6547ebc12ead591911c8e87958fe",
+      "sha256": "39a0c0e0e31820ff33274d6d679cca0f01a163553371911ea659323ec2c346a8"
+    },
+    {
+      "path": "test/verify-app.mjs",
+      "gitBlobSha1": "9d9bee1040c93675d5f33f7e9e8e7e9c06f51f55",
+      "sha256": "bbce40415ac3a51ae667aeadf756cb97f4e06e197566fe211049796e5705eddb"
+    },
+    {
+      "path": "test/verify-jarvis-singleton.mjs",
+      "gitBlobSha1": "8462e2163c415a06b97fdb2afb698c715d4655de",
+      "sha256": "b654330ddc61e5467d85d7e5a33d546253d6cd46f1ffd891c800ad3df8197806"
+    },
+    {
+      "path": "test/verify-external-api.mjs",
+      "gitBlobSha1": "557cc66ed2d5f3d1812fb3bd9ed6cf7a8bdd79af",
+      "sha256": "bbc8ba0d28965a37c071057a47b33e8a8cc124175e3fdcf43851bedc81b7149d"
+    },
+    {
+      "path": "test/verify-migration.mjs",
+      "gitBlobSha1": "b6c54e1ee6cbf4cea74024faf0548bb68df6208d",
+      "sha256": "66bce24a04051287fbf09bac2361df9745b81cfb58d587dae55fd8f52598e626"
+    }
+  ],
+  "files": [
+    {
+      "path": "scripts/core.mjs",
+      "role": "frozen_closure_dependency",
+      "gitBlobSha1": "34441cce3726bfd8f37b71795ca328a51a653376",
+      "sha256": "c4fee12a66dcb413ab9a3989797d2ccf3023b60f2c0fe9436ac9bae1af58d62b",
+      "bytes": 4266
+    },
+    {
+      "path": "scripts/migrate.mjs",
+      "role": "removed_from_active_tree",
+      "gitBlobSha1": "6a2a6dcd3a3cca0d9a739ab43969b90c681b0269",
+      "sha256": "74d24d13609e2b6464064fdc0a0767e747516d825e8c62eb9d90044cd364d19d",
+      "bytes": 2060
+    },
+    {
+      "path": "scripts/rebind-jarvis.mjs",
+      "role": "removed_from_active_tree",
+      "gitBlobSha1": "525541e8c1b28e99df2122494d63e9de8f284dd3",
+      "sha256": "e3ae8bfc9f2a7cf3cb8a480f2c1dbd510a2b9d81e2fbfd6ce622610ba297bed1",
+      "bytes": 1735
+    },
+    {
+      "path": "scripts/setup-legacy.mjs",
+      "role": "removed_from_active_tree",
+      "gitBlobSha1": "41556363abdcfcd9f376aacee573c9e3e89ddb84",
+      "sha256": "5e4c3b1ac6cf0bde297d3c89d17407a90e042e93db885bd3c4f9837061b4fe84",
+      "bytes": 7170
+    },
+    {
+      "path": "src/agy-llm-proxy.mjs",
+      "role": "frozen_closure_dependency",
+      "gitBlobSha1": "9551c5c1bfd7a587086db8e30260e3f63dbe204f",
+      "sha256": "ac3e4efb5303e3f40df22ea70a98ffeb982b6a9cf2945555292e28df9adc34ad",
+      "bytes": 11562
+    },
+    {
+      "path": "src/atomic-file.mjs",
+      "role": "frozen_closure_dependency",
+      "gitBlobSha1": "cff07adcd180fa0069207a64536e54f58f40ce00",
+      "sha256": "3b032fdfad6b6d5b907b40378ba51d470e83c252a5b4ca65f60537b1a2bc2824",
+      "bytes": 1757
+    },
+    {
+      "path": "src/boot.mjs",
+      "role": "frozen_closure_dependency",
+      "gitBlobSha1": "ccf3610286abcc080af7bf761197422c4d9d3ba3",
+      "sha256": "6309088731bcda798c427c220be7bfc8bb0c8e47a732dc2292a4ce35d978fbb4",
+      "bytes": 129
+    },
+    {
+      "path": "src/config.mjs",
+      "role": "frozen_closure_dependency",
+      "gitBlobSha1": "4b0b449ac361686b4ca9371e88dbb4b0caf22c29",
+      "sha256": "8df666fd141ac44c5a8412b57adce73cd04aa6dc5086c5228a271674b0285da7",
+      "bytes": 20896
+    },
+    {
+      "path": "src/core-api.mjs",
+      "role": "frozen_closure_dependency",
+      "gitBlobSha1": "070a4ade19e202932a14a1a29b17de3e4f614f69",
+      "sha256": "3e4454360a9bbc11ec2a153d19a4a8dc53161bc29d843090cae56d601f1a1c03",
+      "bytes": 11580
+    },
+    {
+      "path": "src/core-engine.mjs",
+      "role": "frozen_closure_dependency",
+      "gitBlobSha1": "da3dec1084c8ec47db05992a7597c8dbb9f59711",
+      "sha256": "11cd40419cd464ef8226002efe0bad985b27e2a426c595a05126ec5c1a4b67c3",
+      "bytes": 24284
+    },
+    {
+      "path": "src/core-learning.mjs",
+      "role": "frozen_closure_dependency",
+      "gitBlobSha1": "858b9f853abbb0901c9400aa18957d746df1f4b2",
+      "sha256": "98bf525c28d2074454f8c796f581f3a075bccdf2af2690047d82afd3b2d85fc2",
+      "bytes": 13182
+    },
+    {
+      "path": "src/core-migrate.mjs",
+      "role": "removed_from_active_tree",
+      "gitBlobSha1": "0faa0dc2c98130524bbed23488a763229b25f4bf",
+      "sha256": "3f63954e136a665afd0ebd54867c04e874ad53feba6468fca59e1856a4acb6a9",
+      "bytes": 74676
+    },
+    {
+      "path": "src/core-recovery.mjs",
+      "role": "frozen_closure_dependency",
+      "gitBlobSha1": "1831f4c31f0e13b7169701588183f37a3de5fcc7",
+      "sha256": "41e7f0c89d7f7dc1c8951b71dda80e4f18f02492117b709f279c1a4f8460f701",
+      "bytes": 5968
+    },
+    {
+      "path": "src/core-store.mjs",
+      "role": "frozen_closure_dependency",
+      "gitBlobSha1": "d17f1b94a91c16e61b05efc75b20495029bbc9d5",
+      "sha256": "00074af0ce6e972e1173e243a493ca8f1e183855c91f1bc573bee1e36320628b",
+      "bytes": 26357
+    },
+    {
+      "path": "src/core-vectors.mjs",
+      "role": "frozen_closure_dependency",
+      "gitBlobSha1": "a38ba51f9c037a3d011611995129966e44338cac",
+      "sha256": "739868dc82be9735bc7088d1285a6483347c6f53b8198a577227b51aa52e9d06",
+      "bytes": 5474
+    },
+    {
+      "path": "src/daemon.mjs",
+      "role": "frozen_closure_dependency",
+      "gitBlobSha1": "a9d62a3987ea0d7ce221f571b27d9046c030af7b",
+      "sha256": "2f4f2801bbb342f04d803f4aeae70e13ea5e23b81bef1abe38affa128c556fd6",
+      "bytes": 8590
+    },
+    {
+      "path": "src/decisions.mjs",
+      "role": "frozen_closure_dependency",
+      "gitBlobSha1": "127e938d80a65ca7efd50f8a712879b482469ae2",
+      "sha256": "2458a44e68eb9a1181dcab19118d9a19926282f0ae186b9bd41a426d23df951c",
+      "bytes": 9464
+    },
+    {
+      "path": "src/distill-dispatch.mjs",
+      "role": "removed_from_active_tree",
+      "gitBlobSha1": "dd672c56ba8e9ecec079efeb20b13e49a5022b09",
+      "sha256": "c240db5c17ab331cb64d89347372bb1b5f6e7e0801626a4d20991de33840e2f9",
+      "bytes": 6622
+    },
+    {
+      "path": "src/engine.mjs",
+      "role": "removed_from_active_tree",
+      "gitBlobSha1": "ae73a826662599bfd8eb87b4773e681633ca45e7",
+      "sha256": "2ee4f75b5f81ad9ed384b6358a481f9eb23bdc06bda7a99c372f8282b13cd51e",
+      "bytes": 98705
+    },
+    {
+      "path": "src/esm-shim-register.mjs",
+      "role": "frozen_closure_dependency",
+      "gitBlobSha1": "ffcfa5cdc8cb8cc962e8a865f93bd1e5120a0998",
+      "sha256": "ccb244c99323d1bc6a0dd28a7c79bd56862cdb9a50fb57edb5ed24847fcba5fa",
+      "bytes": 86
+    },
+    {
+      "path": "src/esm-shim.mjs",
+      "role": "removed_from_active_tree",
+      "gitBlobSha1": "58f3cd4525cd282585246dde8ea9590455f13b6e",
+      "sha256": "959b921e76ee7508f992fd745e30841f3bfb982b7a6605f0a2958bd133323f56",
+      "bytes": 1705
+    },
+    {
+      "path": "src/external-memory.mjs",
+      "role": "frozen_closure_dependency",
+      "gitBlobSha1": "8d965be94a1924c2860b9111190d41e1bc3faecb",
+      "sha256": "5bcbe50097c8f979261c3c7f16a423634f699838580ef58fcd6455371c69dbe4",
+      "bytes": 17182
+    },
+    {
+      "path": "src/hook-client.mjs",
+      "role": "frozen_closure_dependency",
+      "gitBlobSha1": "e140b9d26b6dbf0b53a5b371337629b54092a2b2",
+      "sha256": "5552656adb5ecb69642a21dbc6782c3ed0bfa12d1fff5c85e8e3473bd74f2ba2",
+      "bytes": 3243
+    },
+    {
+      "path": "src/legacy-roundtrip.mjs",
+      "role": "removed_from_active_tree",
+      "gitBlobSha1": "cedbe804ffc349f070b2bf6ebe132e6e8e729118",
+      "sha256": "77bfbaf337bab496574bef4116775ec4a35569e4a786334f0d574674bd3671a6",
+      "bytes": 10383
+    },
+    {
+      "path": "src/log-tail.mjs",
+      "role": "frozen_closure_dependency",
+      "gitBlobSha1": "caa3a4c89e10092cccc942f03b0193050600ead5",
+      "sha256": "ef1e03fe2dbbc72f874dd11ce48ee4c44419194c5efc894bc9857e25a08bef95",
+      "bytes": 3459
+    },
+    {
+      "path": "src/memory-lifecycle.mjs",
+      "role": "removed_from_active_tree",
+      "gitBlobSha1": "a559a4c3556a5ad35050721e2978726101b87067",
+      "sha256": "567ece533e30e2017c99b12f9b4cc84dc17c14b144f9a00b2df6935624b2f678",
+      "bytes": 6426
+    },
+    {
+      "path": "src/memory-policy.mjs",
+      "role": "frozen_closure_dependency",
+      "gitBlobSha1": "7c6327761487958954bb0f4593821b90f76b3bf2",
+      "sha256": "91677e08761255ac769ec5e0d61dddc4a55827d5858eb16b71fba08a8a86ac07",
+      "bytes": 1851
+    },
+    {
+      "path": "src/project-api.mjs",
+      "role": "frozen_closure_dependency",
+      "gitBlobSha1": "523f95dcaca9d5a7217610d96024f04dc0b45d0d",
+      "sha256": "a3ce097edbbceab65f994d81ae82080a34e6d3139183675bd96024ce3a738078",
+      "bytes": 9697
+    },
+    {
+      "path": "src/project-lab.mjs",
+      "role": "frozen_closure_dependency",
+      "gitBlobSha1": "a2fc4cb1d8cb58b4e05123512e9128d9b3069014",
+      "sha256": "1b1aece4bdcd7aafbbfb25861b99799a43c60dcf309e449a62bea0b8727df8e0",
+      "bytes": 2383
+    },
+    {
+      "path": "src/project-registry.mjs",
+      "role": "frozen_closure_dependency",
+      "gitBlobSha1": "cfb8695997c7279dc7d546697680563cf096114c",
+      "sha256": "852272cee8bdacde2c8b2bbdcf04efe932976916c1c429fcf819a1c3bc59aad8",
+      "bytes": 11389
+    },
+    {
+      "path": "src/project-scope.mjs",
+      "role": "frozen_closure_dependency",
+      "gitBlobSha1": "d1b40ae0b53e86abed09bfec0ee3f56b0e232912",
+      "sha256": "1a117b0469228440fb27001ab8b36bd9a94a3dda3f47ef8f1e99cf3729c65437",
+      "bytes": 3485
+    },
+    {
+      "path": "src/project-transfer.mjs",
+      "role": "frozen_closure_dependency",
+      "gitBlobSha1": "ffd18dd07b6c4687960216401b9ca848f3e1958d",
+      "sha256": "ede2b045aced0c53263d814c47451c55b7e83549c16485e82de72705a73695d6",
+      "bytes": 16132
+    },
+    {
+      "path": "src/project-wire.mjs",
+      "role": "frozen_closure_dependency",
+      "gitBlobSha1": "24d724edc752bef8cc8028f73e6eb4139184d72e",
+      "sha256": "6132d941702e157b375db4f38e722b5bf1a56419b02db6154aaf99d74e211751",
+      "bytes": 2658
+    },
+    {
+      "path": "src/recall-trace.mjs",
+      "role": "removed_from_active_tree",
+      "gitBlobSha1": "335d13272e0f6cfa14ba331dc68f6cc369180f63",
+      "sha256": "60afbfd4bbbbcdc48ad0407dc9a6bab71da4ec0851e9af198904e2a0d5b1ae6c",
+      "bytes": 3583
+    },
+    {
+      "path": "src/runtime-setup.mjs",
+      "role": "removed_from_active_tree",
+      "gitBlobSha1": "045d008bf04c393851cd63ca84f88b577f6121b7",
+      "sha256": "59aa5a9e663cafca36e51318e56e2c3c419f63f7d91eb773d911acc7524528e9",
+      "bytes": 17702
+    },
+    {
+      "path": "src/scoped-runner.mjs",
+      "role": "removed_from_active_tree",
+      "gitBlobSha1": "feb3d525db0092dfd58bf4871c1be0ea74fdb8e0",
+      "sha256": "caed8cf9658307c1f6d665e3688618e312bff031ba9291ad10fae850c730ba07",
+      "bytes": 6711
+    },
+    {
+      "path": "src/server.mjs",
+      "role": "frozen_closure_dependency",
+      "gitBlobSha1": "4c9db680dee923ea06e3b3da538ad624ff71c03a",
+      "sha256": "d0a17e596a9583118de9dca0a3b49ceba2c74dacc13df5cdcb6fd3e9f2bde883",
+      "bytes": 88384
+    },
+    {
+      "path": "src/session-index.mjs",
+      "role": "removed_from_active_tree",
+      "gitBlobSha1": "4d7159d33e22549df6fcb13a76d74e1e168ebd25",
+      "sha256": "740ec6a2fbaf0bb5d314f85437207fffe4ba2cca34d8b5888f3bc65188662f7b",
+      "bytes": 59492
+    },
+    {
+      "path": "src/soul/compiler.mjs",
+      "role": "frozen_closure_dependency",
+      "gitBlobSha1": "76cadf955ec52b6214285a385eff925bdf5bc9dd",
+      "sha256": "b2588f952d6cc340d1781238c8a7d0d988dfd1cbca9d7376b6d13a962b1998f2",
+      "bytes": 14965
+    },
+    {
+      "path": "src/soul/manager.mjs",
+      "role": "frozen_closure_dependency",
+      "gitBlobSha1": "02564cbdc22b1736b35e9c349c6216019ee64d4c",
+      "sha256": "0e7bce2d80d537982ac9f738bac322ff6fb4851dbb7123def61e03c683b2dcf3",
+      "bytes": 20131
+    },
+    {
+      "path": "src/soul/market.mjs",
+      "role": "frozen_closure_dependency",
+      "gitBlobSha1": "f0cf0a70523832e5d944d9d1ce742200d3ce9e67",
+      "sha256": "2d9976505c4b752a215d27f2871c86d174580cf88f825038dca1d438f4329a6c",
+      "bytes": 14909
+    },
+    {
+      "path": "src/soul/store.mjs",
+      "role": "frozen_closure_dependency",
+      "gitBlobSha1": "004e62f1a6dc9e2b5a7de2ad5de526cbac686a8f",
+      "sha256": "964e090e9769f2fdfe515a3e175acda75141780f0f394ca8487a65cde9cb2851",
+      "bytes": 28409
+    },
+    {
+      "path": "src/soul/yaml-md.mjs",
+      "role": "frozen_closure_dependency",
+      "gitBlobSha1": "1b1f07b1b08b83f9262c197723730a4365878531",
+      "sha256": "c3b4200446c44d3c246d565c5e98f101e6f0eb7dd4f636b99aff9b0a1f4f2517",
+      "bytes": 11395
+    },
+    {
+      "path": "src/transcript-parser.mjs",
+      "role": "frozen_closure_dependency",
+      "gitBlobSha1": "0d71843541f8a3ccb1d93e4facc59ef086ac5d66",
+      "sha256": "4ccdd11764940e52704d045959ce01df2884be51b4086abdc3d754be60131122",
+      "bytes": 7432
+    },
+    {
+      "path": "test/verify-app.mjs",
+      "role": "removed_from_active_tree",
+      "gitBlobSha1": "9d9bee1040c93675d5f33f7e9e8e7e9c06f51f55",
+      "sha256": "bbce40415ac3a51ae667aeadf756cb97f4e06e197566fe211049796e5705eddb",
+      "bytes": 37040
+    },
+    {
+      "path": "test/verify-external-api.mjs",
+      "role": "removed_from_active_tree",
+      "gitBlobSha1": "557cc66ed2d5f3d1812fb3bd9ed6cf7a8bdd79af",
+      "sha256": "bbc8ba0d28965a37c071057a47b33e8a8cc124175e3fdcf43851bedc81b7149d",
+      "bytes": 38565
+    },
+    {
+      "path": "test/verify-jarvis-singleton.mjs",
+      "role": "removed_from_active_tree",
+      "gitBlobSha1": "8462e2163c415a06b97fdb2afb698c715d4655de",
+      "sha256": "b654330ddc61e5467d85d7e5a33d546253d6cd46f1ffd891c800ad3df8197806",
+      "bytes": 38906
+    },
+    {
+      "path": "test/verify-lifecycle.mjs",
+      "role": "removed_from_active_tree",
+      "gitBlobSha1": "66c5388eff9ed54bbc20d0db42d7076ea135b6a9",
+      "sha256": "5a2f0eebaea79382909c105b910a3bf84a7b06cb6bb6d5264dbc3e361fee5665",
+      "bytes": 49045
+    },
+    {
+      "path": "test/verify-migration.mjs",
+      "role": "removed_from_active_tree",
+      "gitBlobSha1": "b6c54e1ee6cbf4cea74024faf0548bb68df6208d",
+      "sha256": "66bce24a04051287fbf09bac2361df9745b81cfb58d587dae55fd8f52598e626",
+      "bytes": 67728
+    },
+    {
+      "path": "test/verify-sessions.mjs",
+      "role": "removed_from_active_tree",
+      "gitBlobSha1": "b02815f7457f6547ebc12ead591911c8e87958fe",
+      "sha256": "39a0c0e0e31820ff33274d6d679cca0f01a163553371911ea659323ec2c346a8",
+      "bytes": 25965
+    },
+    {
+      "path": "test/verify.mjs",
+      "role": "removed_from_active_tree",
+      "gitBlobSha1": "63a8169d442c7f751c28b2ff1b7a005872f45524",
+      "sha256": "c3eb06cd64a1dc8d96e8c9c791fb20380ddfa86bb6e151660195caec77de474d",
+      "bytes": 34195
+    },
+    {
+      "path": "ui/sessions-view.js",
+      "role": "frozen_closure_dependency",
+      "gitBlobSha1": "18589808bea1366dd0364d4bbf8eac82aabab230",
+      "sha256": "58e62ddc1ef4fb511f58b985c0075b44e3e31801061c7e1ffb920ea032f5c494",
+      "bytes": 11711
+    },
+    {
+      "path": "README.md",
+      "role": "archive_metadata",
+      "gitBlobSha1": null,
+      "sha256": "b1d81a534d61e5511476b20b56079104f46c07da55100e0304cdae9d04fa679b",
+      "bytes": 15069
+    },
+    {
+      "path": "package.json",
+      "role": "archive_metadata",
+      "gitBlobSha1": null,
+      "sha256": "e6ea9767fc6fcdd685348097c1a335c9b5c8e10925aebf85d6b4b152fb789da2",
+      "bytes": 1278
+    },
+    {
+      "path": "scripts/verify-archive.mjs",
+      "role": "archive_metadata",
+      "gitBlobSha1": null,
+      "sha256": "f809f5c68ae86bf3e794ac713f8770906e1e75c2dae5f740322c3635a4be34e3",
+      "bytes": 8682
+    }
+  ]
+}

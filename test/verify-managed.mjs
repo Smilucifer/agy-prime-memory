@@ -370,7 +370,7 @@ test('fails closed on missing, nonregular, symlink, zero-byte, and unknown datab
   fs.writeFileSync(path.join(legacyDir, 'memory.db'), 'legacy');
   fs.writeFileSync(path.join(legacyDir, 'migration.json'), JSON.stringify({ ...binding, phase: 'active' }));
   sb.writeConfig({ kernel: 'independent', memoryDir: legacyDir, libraryBinding: binding });
-  await assert.rejects(() => new PrimeMemoryEngine(loadPluginConfig()).init(), err => err?.code === 'legacy_directory_requires_migration');
+  await assert.rejects(async () => new PrimeMemoryEngine(loadPluginConfig()).init(), err => err?.code === 'legacy_directory_requires_migration');
   assert.equal(fs.existsSync(path.join(legacyDir, 'prime.sqlite')), false);
 
   sb.assertNoUnrelatedWrites();

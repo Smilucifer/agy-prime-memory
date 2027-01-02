@@ -23,7 +23,9 @@ const fixture = async (t, modelEnabled = false) => {
     fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 });
   });
   assert.equal(cfg.kernel, 'independent');
-  assert.equal(cfg.dshMemoryDir, path.join(root, 'memory'));
+  assert.equal(cfg.memoryDir, path.join(root, 'memory'));
+  assert.equal(Object.hasOwn(cfg, 'dshMemoryDir'), false);
+  assert.equal(Object.hasOwn(cfg, 'dshPrimeMemoryPkg'), false);
   const restart = async () => {
     await server?.shutdown({ exitProcess: false });
     server = await startDaemonEngineServer({ cfg, httpOnly: true });

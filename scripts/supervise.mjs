@@ -10,7 +10,8 @@
  * Pure Node.js builtins only. Never imports src/server.mjs or probeHealthyDaemon.
  */
 import { spawn } from 'node:child_process';
-import { predatesBoot } from '../src/config.mjs';
+import { assertNoLegacyConfigFields, predatesBoot } from '../src/config.mjs';
+import { resolveDescriptorMemoryDir } from '../src/host-contract.mjs';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -416,6 +417,11 @@ function validateRoleSpec(root, role, pinsRead = readIdentityPins(root)) {
 
   if (cfg.kernel !== 'independent') {
     return baseFail('unsupported_kernel');
+  }
+  try {
+    assertNoLegacyConfigFields(cfg);
+  } catch (err) {
+    return baseFail(err?.code || 'legacy_config_unsupported');
   }
   if (typeof cfg.memoryDir !== 'string' || !cfg.memoryDir.trim() || !path.isAbsolute(cfg.memoryDir.trim())) {
     return baseFail('invalid_memory_dir');
@@ -944,13 +950,20 @@ async function probeRoleDaemon(spec, timeoutMs = 2000) {
     };
   }
 
-  const descMemDir =
-    typeof desc.memoryDir === 'string' && desc.memoryDir.trim()
-      ? desc.memoryDir
-      : typeof desc.dshMemoryDir === 'string'
-        ? desc.dshMemoryDir
-        : '';
-  if (!descMemDir || canonicalPath(descMemDir) !== spec.canonicalMemoryDir) {
+  if (desc.kernel !== undefined && desc.kernel !== 'independent') {
+    return {
+      ok: false,
+      status: 'mismatch',
+      reason: 'descriptor_kernel_mismatch',
+      pid,
+      host,
+      port,
+      pidAlive: true,
+    };
+  }
+
+  const descMem = resolveDescriptorMemoryDir(desc);
+  if (!descMem.ok || !descMem.dir || canonicalPath(descMem.dir) !== spec.canonicalMemoryDir) {
     return {
       ok: false,
       status: 'mismatch',
@@ -1076,13 +1089,8 @@ async function probeRoleDaemon(spec, timeoutMs = 2000) {
     };
   }
 
-  const healthMemDir =
-    typeof health.memoryDir === 'string' && health.memoryDir.trim()
-      ? health.memoryDir
-      : typeof health.dshMemoryDir === 'string'
-        ? health.dshMemoryDir
-        : '';
-  if (!healthMemDir || canonicalPath(healthMemDir) !== spec.canonicalMemoryDir) {
+  const healthMem = resolveDescriptorMemoryDir(health);
+  if (!healthMem.ok || !healthMem.dir || canonicalPath(healthMem.dir) !== spec.canonicalMemoryDir) {
     return {
       ok: false,
       status: 'mismatch',
@@ -1248,7 +1256,6 @@ function buildIsolatedChildEnv(spec) {
   env.AGY_PRIME_MEMORY_CONFIG = spec.configPath;
   env.PLUGIN_ROOT = PLUGIN_ROOT_DIR;
   env.PLUGIN_DATA = spec.memoryDir;
-  env.DSH_HOME = path.join(spec.memoryDir, '.isolated-dsh');
   env.AGY_PRIME_MEMORY_AUTO_RESTART = '0';
   env.HF_HUB_OFFLINE = '1';
   return env;
@@ -2264,6 +2271,8 @@ export const __internal = {
   validateBothRolesDetailed,
   verifyOfflineDbIdentity,
   buildSupervisorStatusPayload,
+  buildIsolatedChildEnv,
+  probeRoleDaemon,
 };
 
 const isMain =

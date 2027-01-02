@@ -174,7 +174,7 @@ export class TranscriptCursorStore {
 
 /**
  * Incrementally parses new user/assistant turns from Antigravity's transcript.jsonl
- * into dsh-prime-memory ConversationMessage[] format.
+ * into Prime Memory conversation message format.
  */
 export function readIncrementalTranscript(transcriptPath, conversationId, cursorStore, opts = {}) {
   if (!transcriptPath || !fs.existsSync(transcriptPath)) {

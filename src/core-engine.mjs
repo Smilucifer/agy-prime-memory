@@ -7,6 +7,11 @@ import { vectorConfig, hybrid } from './core-vectors.mjs';
 import { atomicWriteTextSync } from './atomic-file.mjs';
 import { workspaceOf } from './memory-policy.mjs';
 import { isExcludedWorkspacePath, normalizeLibraryBinding, resolveRealPathForMatch } from './config.mjs';
+import {
+  assertIndependentKernel,
+  buildEngineSelfCheck,
+  getConfiguredMemoryDir,
+} from './host-contract.mjs';
 import { projectDecision, relevantDecision, skipMemory } from './decisions.mjs';
 import { readIncrementalTranscript } from './transcript-parser.mjs';
 import { invokeAgyCliCompletion } from './agy-llm-proxy.mjs';
@@ -41,8 +46,15 @@ function predicate(index, column, words, args) {
 
 export class PrimeMemoryEngine {
   constructor(cfg) {
+    const hasBindingProp = Boolean(
+      cfg && typeof cfg === 'object' && Object.hasOwn(cfg, 'libraryBinding') && cfg.libraryBinding !== undefined,
+    );
+    assertIndependentKernel(cfg, {
+      managed: hasBindingProp,
+      managedErrorCode: 'invalid_library_binding',
+    });
     this.pluginConfig = cfg;
-    this.dataDir = cfg.memoryDir;
+    this.dataDir = getConfiguredMemoryDir(cfg);
     const log = message => process.stderr.write('[prime] ' + redactLogText(String(message)) + '\n');
     this.logger = { info: log, warn: log, error: log, debug() {} };
     this.ready = false;
@@ -52,12 +64,17 @@ export class PrimeMemoryEngine {
   async init() {
     const cfg = this.pluginConfig;
     const managed = Object.hasOwn(cfg, 'libraryBinding') && cfg.libraryBinding !== undefined;
+    assertIndependentKernel(cfg, {
+      managed,
+      managedErrorCode: 'invalid_library_binding',
+    });
+    this.dataDir = getConfiguredMemoryDir(cfg);
     if (managed) {
-      if (cfg.kernel !== 'independent') fail('invalid_library_binding', 400);
-      if (typeof this.dataDir !== 'string' || !this.dataDir.trim()) fail('invalid_library_binding', 400);
+      if (!this.dataDir) fail('invalid_library_binding', 400);
       const binding = normalizeLibraryBinding(cfg.libraryBinding);
       this.store = new CoreStore(this.dataDir, { libraryBinding: binding });
     } else {
+      if (!this.dataDir) fail('missing_memory_dir', 400);
       this.store = new CoreStore(this.dataDir);
     }
     try {
@@ -105,9 +122,15 @@ export class PrimeMemoryEngine {
 
   getSelfCheck() {
     const cfg = this.pluginConfig;
-    return { ok: true, pid: process.pid, ready: this.ready, kernel: cfg.kernel, capabilities,
-      ...this.store.identity(), configPath: cfg._configPath, dshMemoryDir: this.dataDir,
-      memoryDir: this.dataDir, soulDataDir: cfg._soulDataDir, excludedWorkspaces: cfg.excludedWorkspaces };
+    return buildEngineSelfCheck({
+      ready: this.ready,
+      identity: this.store.identity(),
+      capabilities,
+      configPath: cfg._configPath,
+      memoryDir: this.dataDir,
+      soulDataDir: cfg._soulDataDir,
+      excludedWorkspaces: cfg.excludedWorkspaces,
+    });
   }
 
   ingestExternalTurns(p) {

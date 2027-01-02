@@ -153,12 +153,6 @@ function isSamePath(a, b) {
     : normA === normB;
 }
 
-function resolveDshHome() {
-  const envHome = process.env.DSH_HOME?.trim();
-  if (envHome) return path.resolve(expandHome(envHome));
-  return path.join(os.homedir(), '.dsh');
-}
-
 export function inferDefaultPluginSlug() {
   const pluginsDir = path.join(os.homedir(), '.gemini', 'config', 'plugins');
   const envRoot = process.env.PLUGIN_ROOT?.trim();
@@ -188,54 +182,9 @@ export function resolveDefaultMemoryDir() {
   return path.join(resolvePluginDataDir(), 'memory');
 }
 
-function resolveLegacyMemoryDir() {
-  const dshMemDir = path.join(resolveDshHome(), 'memory');
-  if (
-    fs.existsSync(path.join(dshMemDir, 'memory.db')) ||
-    fs.existsSync(path.join(dshMemDir, 'records'))
-  ) {
-    return dshMemDir;
-  }
-  return path.join(resolvePluginDataDir(), 'memory');
-}
-
-export function resolveDefaultPkgDir() {
-  const repoCandidate = path.join(REPO_ROOT, 'node_modules', 'dsh-prime-memory');
-  const candidates = [repoCandidate];
-
-  const envRoot = process.env.PLUGIN_ROOT?.trim();
-  if (envRoot) {
-    const rootCandidate = path.join(
-      path.resolve(expandHome(envRoot)),
-      'node_modules',
-      'dsh-prime-memory',
-    );
-    if (!isSamePath(rootCandidate, repoCandidate)) {
-      candidates.push(rootCandidate);
-    }
-  }
-
-  const runtimeDir = path.join(resolvePluginDataDir(), 'runtime');
-  const runtimeCandidate = path.join(runtimeDir, 'node_modules', 'dsh-prime-memory');
-  candidates.push(
-    runtimeCandidate,
-    path.join(resolveDshHome(), 'profiles', 'desktop', 'node_modules', 'dsh-prime-memory'),
-  );
-
-  for (const candidate of candidates) {
-    if (!fs.existsSync(path.join(candidate, 'dist', 'index.js'))) continue;
-    if (isSamePath(candidate, runtimeCandidate)) {
-      const cordisPkg = path.join(runtimeDir, 'node_modules', '@deepseek-ai', 'cordis', 'package.json');
-      if (!fs.existsSync(cordisPkg)) continue;
-    }
-    return candidate;
-  }
-  return repoCandidate;
-}
-
 export const DEFAULT_CONFIG = {
-  dshMemoryDir: '',
-  dshPrimeMemoryPkg: '',
+  kernel: 'independent',
+  memoryDir: '',
   mode: 'auto', // 'auto' | 'work' | 'chat' | 'off'
   excludedWorkspaces: [],
   recall: {
@@ -272,6 +221,7 @@ export const DEFAULT_CONFIG = {
     },
   },
   embedding: {
+    localFeatures: false,
     mirror: 'https://hf-mirror.com',
     proxy: '',
     allowLocalModels: true,
@@ -302,7 +252,6 @@ export const DEFAULT_CONFIG = {
   },
   sessions: {
     enabled: true,
-    includeDsh: true,
     dbPath: '',
     syncIntervalMs: 20000,
   },
@@ -371,6 +320,35 @@ function configError(code, message) {
   const err = new Error(message || code);
   err.code = code;
   return err;
+}
+
+export function assertNoLegacyConfigFields(rawCfg) {
+  if (!rawCfg || typeof rawCfg !== 'object' || Array.isArray(rawCfg)) return;
+  if (Object.hasOwn(rawCfg, 'dshMemoryDir') && rawCfg.dshMemoryDir !== undefined) {
+    throw configError(
+      'legacy_config_unsupported',
+      'dshMemoryDir is no longer supported; configure memoryDir with kernel: "independent".',
+    );
+  }
+  if (Object.hasOwn(rawCfg, 'dshPrimeMemoryPkg') && rawCfg.dshPrimeMemoryPkg !== undefined) {
+    throw configError(
+      'legacy_config_unsupported',
+      'dshPrimeMemoryPkg is no longer supported in independent mode.',
+    );
+  }
+  if (
+    rawCfg.sessions &&
+    typeof rawCfg.sessions === 'object' &&
+    !Array.isArray(rawCfg.sessions) &&
+    Object.hasOwn(rawCfg.sessions, 'includeDsh') &&
+    rawCfg.sessions.includeDsh !== undefined &&
+    rawCfg.sessions.includeDsh !== false
+  ) {
+    throw configError(
+      'legacy_config_unsupported',
+      'sessions.includeDsh is no longer supported in independent mode.',
+    );
+  }
 }
 
 export function normalizeLibraryBinding(raw) {
@@ -501,6 +479,7 @@ export function loadPluginConfig({ requireProjectLabConfig = false } = {}) {
   const linkedHost = Object.hasOwn(userCfg, 'managedConfig');
   if (linkedHost) {
     const linked = linkedPrimary(cfgPath, userCfg);
+    assertNoLegacyConfigFields(userCfg);
     userCfg = linked.config;
     cfgPath = linked.expected;
   }
@@ -555,62 +534,60 @@ export function loadPluginConfig({ requireProjectLabConfig = false } = {}) {
     }
   }
 
+  if (userCfg.kernel !== undefined && userCfg.kernel !== 'independent') {
+    throw configError(
+      'unsupported_kernel',
+      'Only kernel "independent" is supported; legacy kernel is no longer available.',
+    );
+  }
+  assertNoLegacyConfigFields(userCfg);
+  if (Object.hasOwn(userCfg, 'memoryDir') && userCfg.memoryDir !== undefined) {
+    if (
+      typeof userCfg.memoryDir !== 'string' ||
+      /[\x00-\x1f\x7f]/.test(userCfg.memoryDir) ||
+      (userCfg.memoryDir.length > 0 && !userCfg.memoryDir.trim())
+    ) {
+      throw configError('invalid_memory_dir', 'memoryDir must be a valid path string');
+    }
+  }
+
   const merged = deepMerge(structuredClone(DEFAULT_CONFIG), userCfg);
+  merged.kernel = 'independent';
 
-  // Existing hosts explicitly bound to a legacy directory stay on their
-  // adapter. A clean install never probes other products' home directories.
-  const legacyBinding = !userCfg.memoryDir && (userCfg.dshMemoryDir || userCfg.dshPrimeMemoryPkg ||
-    fs.existsSync(path.join(resolveDefaultMemoryDir(), 'memory.db')));
-  merged.kernel = userCfg.kernel ?? (legacyBinding ? 'legacy' : 'independent');
-  if (!['independent','legacy'].includes(merged.kernel)) throw Error('Unsupported kernel');
-  const native = merged.kernel === 'independent';
-  if (hasBinding && !native) {
-    throw configError('invalid_library_binding', 'libraryBinding requires independent kernel');
-  }
-  if (!native && !fs.existsSync(path.join(REPO_ROOT, 'src', 'engine.mjs'))) {
-    throw Error('Legacy library requires the compatibility distribution. Use a separate directory for the independent kernel.');
-  }
-  const rawMemDir = native ? merged.memoryDir ?? merged.dshMemoryDir : merged.dshMemoryDir;
-  merged.dshMemoryDir = rawMemDir?.trim() ? path.resolve(expandHome(rawMemDir))
-    : native ? resolveDefaultMemoryDir() : resolveLegacyMemoryDir();
+  const rawMemDir = typeof merged.memoryDir === 'string' ? merged.memoryDir.trim() : '';
+  const memoryDir = rawMemDir
+    ? path.resolve(expandHome(rawMemDir))
+    : resolveDefaultMemoryDir();
 
-  const rawPkgDir =
-    typeof merged.dshPrimeMemoryPkg === 'string' ? merged.dshPrimeMemoryPkg.trim() : '';
-  merged.dshPrimeMemoryPkg = native ? '' : rawPkgDir
-    ? path.resolve(expandHome(rawPkgDir))
-    : resolveDefaultPkgDir();
+  if (
+    fs.existsSync(path.join(memoryDir, 'memory.db')) ||
+    fs.existsSync(path.join(memoryDir, 'records'))
+  ) {
+    throw configError(
+      'legacy_directory_requires_migration',
+      'Legacy memory directory (memory.db or records) cannot be opened directly in independent mode.',
+    );
+  }
+
+  merged.memoryDir = memoryDir;
+  if (merged.sessions && typeof merged.sessions === 'object') {
+    delete merged.sessions.includeDsh;
+  }
 
   merged._dataDir = dataDir;
   merged._configPath = cfgPath;
-  merged._daemonFile = path.join(merged.dshMemoryDir, 'agy-prime-memory-daemon.json');
-  merged._lockFile = path.join(merged.dshMemoryDir, 'agy-prime-memory-daemon.lock');
-  merged._cursorFile = path.join(merged.dshMemoryDir, 'agy-transcript-cursors.json');
+  merged._daemonFile = path.join(memoryDir, 'agy-prime-memory-daemon.json');
+  merged._lockFile = path.join(memoryDir, 'agy-prime-memory-daemon.lock');
+  merged._cursorFile = path.join(memoryDir, 'agy-transcript-cursors.json');
 
   const rawLogFile = typeof merged.daemon?.logFile === 'string' ? merged.daemon.logFile.trim() : '';
   merged._logFile = rawLogFile
     ? path.resolve(expandHome(rawLogFile))
-    : path.join(merged.dshMemoryDir, 'agy-prime-memory.log');
+    : path.join(memoryDir, 'agy-prime-memory.log');
 
-  const rawSoulDir = typeof merged.soul?.dataDir === 'string' ? merged.soul.dataDir.trim() : '';
-  const cfgSiblingSouls = path.join(path.dirname(cfgPath), 'souls');
-  merged._soulDataDir = rawSoulDir
-    ? path.resolve(expandHome(rawSoulDir))
-    : fs.existsSync(cfgSiblingSouls)
-      ? cfgSiblingSouls
-      : path.join(dataDir, 'souls');
+  merged._sessionIndexDb = path.join(memoryDir, 'prime.sqlite');
+  merged._soulDataDir = path.join(memoryDir, 'souls');
 
-  const rawSessionDb =
-    typeof merged.sessions?.dbPath === 'string' ? merged.sessions.dbPath.trim() : '';
-  merged._sessionIndexDb = rawSessionDb
-    ? path.resolve(expandHome(rawSessionDb))
-    : path.join(dataDir, 'sessions-index.db');
-
-  if (native) {
-    merged.memoryDir = merged.dshMemoryDir;
-    merged._sessionIndexDb = path.join(merged.memoryDir, 'prime.sqlite');
-    merged._soulDataDir = path.join(merged.memoryDir, 'souls');
-    merged.sessions.includeDsh = false;
-  }
   if (hasBinding) {
     merged.libraryBinding = libraryBinding;
   }

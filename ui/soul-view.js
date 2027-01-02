@@ -377,7 +377,7 @@ function renderCardsSubtab(soul) {
               </div>
 
               <div class="soul-field" style="margin-top:8px;">
-                <label class="field-label">专属关系备注（Relationship Notes，可选，独立于 DSH 用户画像）</label>
+                <label class="field-label">专属关系备注（Relationship Notes，可选，独立于 L3 用户画像）</label>
                 <textarea id="soul-ed-pair" class="input soul-textarea" rows="3" placeholder="例如：我们约定每次修 Bug 后补回归测试；平时称呼偏好等...">${esc(ed.pairNote)}</textarea>
               </div>
             `

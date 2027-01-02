@@ -68,7 +68,6 @@
   },
   "sessions": {
     "enabled": true,
-    "includeDsh": false,
     "dbPath": "",
     "syncIntervalMs": 20000
   }

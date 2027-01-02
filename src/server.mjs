@@ -10,7 +10,6 @@ import {
   loadPluginConfig,
   resolveConfigPath,
   predatesBoot,
-  resolveRealPathForMatch,
 } from './config.mjs';
 import { workspaceOf } from './memory-policy.mjs';
 import { atomicWriteTextSync } from './atomic-file.mjs';
@@ -20,6 +19,29 @@ import { parseProject } from './project-wire.mjs';
 import { hostRequest, capabilities, contextCount } from './core-api.mjs';
 import { invokeAgyCliCompletion } from './agy-llm-proxy.mjs';
 import { redactLogText } from './log-tail.mjs';
+import { PrimeMemoryEngine } from './core-engine.mjs';
+import {
+  HOST_DESCRIPTOR_FILE,
+  assertIndependentKernel,
+  assertManagedDaemonConfig,
+  buildDaemonDescriptor,
+  buildDaemonHealthResponse,
+  buildHostDescriptor,
+  buildSourceSelfCheckResponse,
+  formatHostForUrl,
+  getConfiguredMemoryDir,
+  hasValidIndependentDescriptor,
+  isAllowedLocalHost,
+  isLoopbackHost,
+  isManagedConfig,
+  isPidAlive,
+  matchesExpectedDaemon,
+  normalizeExpectedBinding,
+  normalizeListenHost,
+  readDaemonDescriptor,
+} from './host-contract.mjs';
+
+export { assertManagedDaemonConfig, isManagedConfig, isPidAlive, readDaemonDescriptor };
 
 const SERVER_INFO = {
   name: 'prime-memory',
@@ -272,7 +294,7 @@ const MCP_TOOLS = [
   // ── App-only tools (hidden from model, invoked only by the MCP App UI) ─
   {
     name: 'app_overview',
-    description: 'Fetch overview status, DSH concurrency check, sanitized config, and recent recalls.',
+    description: 'Fetch overview status, sanitized config, and recent recalls.',
     inputSchema: { type: 'object', properties: {} },
     _meta: APP_ONLY_META,
   },
@@ -578,7 +600,7 @@ const MCP_TOOLS = [
   },
   {
     name: 'app_session_search',
-    description: 'Search indexed AGY & DSH conversation transcripts for the Sessions tab.',
+    description: 'Search indexed conversation transcripts (including archived historical sessions) for the Sessions tab.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -612,7 +634,7 @@ const MCP_TOOLS = [
   },
   {
     name: 'app_session_reindex',
-    description: 'Trigger incremental or full reindex of AGY & DSH session transcripts.',
+    description: 'Rebuild the full-text search index over stored conversation history.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -707,52 +729,6 @@ function createHttpError(statusCode, code, message) {
   err.statusCode = statusCode;
   err.code = code;
   return err;
-}
-
-function formatHostForUrl(host) {
-  const h = String(host || '127.0.0.1').trim() || '127.0.0.1';
-  if (h.includes(':') && !(h.startsWith('[') && h.endsWith(']'))) {
-    return `[${h}]`;
-  }
-  return h;
-}
-
-const ALLOWED_LOOPBACK_HOSTS = new Set(['127.0.0.1', '::1', 'localhost']);
-
-function normalizeListenHost(rawHost, logger) {
-  const candidate = rawHost != null ? String(rawHost).trim() : '';
-  if (!candidate) return '127.0.0.1';
-  const unwrapped =
-    candidate.startsWith('[') && candidate.endsWith(']')
-      ? candidate.slice(1, -1).trim()
-      : candidate;
-  const lower = unwrapped.toLowerCase();
-  if (ALLOWED_LOOPBACK_HOSTS.has(lower)) {
-    return lower;
-  }
-  const msg = `[agy-prime-memory] daemon.host "${candidate}" is not a loopback address; falling back to 127.0.0.1`;
-  logger?.warn?.(msg);
-  process.stderr.write(`${msg}\n`);
-  return '127.0.0.1';
-}
-
-function isAllowedLocalHost(hostHeader, boundPort, listenHost = '127.0.0.1') {
-  if (typeof hostHeader !== 'string') return false;
-  const normalized = hostHeader.trim().toLowerCase();
-  if (!normalized) return false;
-  if (!Number.isInteger(boundPort) || boundPort <= 0) return false;
-
-  const allowedHosts = new Set(['127.0.0.1', 'localhost', '[::1]']);
-  if (typeof listenHost === 'string' && listenHost.trim()) {
-    const raw = listenHost.trim().toLowerCase();
-    allowedHosts.add(formatHostForUrl(raw).toLowerCase());
-  }
-
-  for (const h of allowedHosts) {
-    if (normalized === `${h}:${boundPort}`) return true;
-    if (boundPort === 80 && normalized === h) return true;
-  }
-  return false;
 }
 
 function verifyBearerToken(authHeader, expectedToken) {
@@ -911,110 +887,6 @@ async function runBypassMcpStub() {
   rl.on('close', () => process.exit(0));
 }
 
-export function isPidAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return err?.code === 'EPERM';
-  }
-}
-
-export function readDaemonDescriptor(daemonFile) {
-  try {
-    if (!daemonFile || !fs.existsSync(daemonFile)) return null;
-    const raw = fs.readFileSync(daemonFile, 'utf8').replace(/^\uFEFF/, '');
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object') return null;
-    return parsed;
-  } catch {
-    return null;
-  }
-}
-
-export function isManagedConfig(cfg) {
-  return Boolean(cfg && cfg.libraryBinding !== undefined && cfg.libraryBinding !== null);
-}
-
-function normalizeExpectedBinding(bindingOrCfg) {
-  if (!bindingOrCfg || typeof bindingOrCfg !== 'object') return null;
-  const raw = 'libraryBinding' in bindingOrCfg ? bindingOrCfg.libraryBinding : bindingOrCfg;
-  if (raw === undefined || raw === null) return null;
-  if (typeof raw !== 'object' || Array.isArray(raw)) {
-    const err = createHttpError(400, 'invalid_library_binding', 'Invalid libraryBinding configuration');
-    err.managed = true;
-    throw err;
-  }
-  const library_id = typeof raw.library_id === 'string' ? raw.library_id.trim() : '';
-  const generation = typeof raw.generation === 'string' ? raw.generation.trim() : '';
-  if (!library_id || !generation) {
-    const err = createHttpError(
-      400,
-      'invalid_library_binding',
-      'Managed libraryBinding requires non-empty library_id and generation',
-    );
-    err.managed = true;
-    throw err;
-  }
-  return { library_id, generation };
-}
-
-function getExpectedMemoryDir(cfg) {
-  if (!cfg || typeof cfg !== 'object') return '';
-  const raw =
-    cfg.kernel === 'independent'
-      ? cfg.memoryDir || cfg.dshMemoryDir
-      : cfg.dshMemoryDir || cfg.memoryDir;
-  return typeof raw === 'string' ? raw.trim() : '';
-}
-
-export function assertManagedDaemonConfig(cfg) {
-  const binding = normalizeExpectedBinding(cfg);
-  if (!binding) return null;
-  if (cfg.kernel !== 'independent') {
-    const err = createHttpError(
-      400,
-      'library_binding_requires_independent_kernel',
-      'Managed libraryBinding requires independent kernel',
-    );
-    err.managed = true;
-    throw err;
-  }
-  const memDir = getExpectedMemoryDir(cfg);
-  if (!memDir) {
-    const err = createHttpError(
-      400,
-      'managed_memory_dir_missing',
-      'Managed daemon requires an existing memory directory',
-    );
-    err.managed = true;
-    throw err;
-  }
-  let stat;
-  try {
-    stat = fs.lstatSync(memDir);
-    if (stat.isDirectory()) {
-      for (const name of ['prime.sqlite', 'migration.json']) {
-        const part = fs.lstatSync(path.join(memDir, name));
-        if (!part.isFile() || part.size === 0) { stat = null; break; }
-      }
-    }
-  } catch {
-    stat = null;
-  }
-  if (!stat || !stat.isDirectory()) {
-    const err = createHttpError(
-      400,
-      'managed_memory_dir_missing',
-      'Managed daemon memory directory does not exist',
-    );
-    err.managed = true;
-    throw err;
-  }
-  return { binding, memoryDir: memDir };
-}
-
 const SAFE_CRASH_IDENT_RE = /^[A-Za-z][A-Za-z0-9_.-]{0,47}$/;
 const HEX_SECRET_RE = /^[0-9a-f]{24,}$/i;
 
@@ -1041,17 +913,6 @@ export function formatRedactedCrashSummary(kind, err) {
   return `[agy-prime-memory] managed crash (kind=${safeKind}, name=${errName}, code=${errCode})`;
 }
 
-function isLoopbackHost(rawHost) {
-  if (rawHost === undefined || rawHost === null || rawHost === '') return true;
-  const candidate = String(rawHost).trim();
-  if (!candidate) return true;
-  const unwrapped =
-    candidate.startsWith('[') && candidate.endsWith(']')
-      ? candidate.slice(1, -1).trim()
-      : candidate;
-  return ALLOWED_LOOPBACK_HOSTS.has(unwrapped.toLowerCase());
-}
-
 function parseProbeArgs(timeoutMsOrOpts = 1500, maybeOpts = {}) {
   let timeoutMs = 1500;
   let opts = maybeOpts && typeof maybeOpts === 'object' ? maybeOpts : {};
@@ -1064,6 +925,9 @@ function parseProbeArgs(timeoutMsOrOpts = 1500, maybeOpts = {}) {
     }
   }
   const cfg = opts.cfg && typeof opts.cfg === 'object' ? opts.cfg : null;
+  if (cfg) {
+    assertIndependentKernel(cfg);
+  }
   const managed = Boolean(opts.managed || isManagedConfig(cfg) || opts.expectedBinding);
   let expectedBinding = null;
   if (opts.expectedBinding !== undefined && opts.expectedBinding !== null) {
@@ -1074,7 +938,7 @@ function parseProbeArgs(timeoutMsOrOpts = 1500, maybeOpts = {}) {
   const expectedMemoryDir =
     typeof opts.expectedMemoryDir === 'string' && opts.expectedMemoryDir.trim()
       ? opts.expectedMemoryDir.trim()
-      : getExpectedMemoryDir(cfg);
+      : getConfiguredMemoryDir(cfg);
   return {
     timeoutMs: Math.max(100, timeoutMs),
     managed,
@@ -1085,83 +949,12 @@ function parseProbeArgs(timeoutMsOrOpts = 1500, maybeOpts = {}) {
   };
 }
 
-function matchesExpectedDaemon(info, health, { managed, expectedBinding, expectedMemoryDir }) {
-  if (!info || typeof info !== 'object') return false;
-  if (!health || typeof health !== 'object') return false;
-  if (health.ok !== true || health.ready !== true) return false;
-  if (!Number.isInteger(health.pid) || health.pid <= 0) return false;
-  if (!isPidAlive(health.pid)) return false;
-  if (managed && (!Number.isInteger(info.pid) || info.pid <= 0)) return false;
-  if (Number.isInteger(info.pid) && health.pid !== info.pid) return false;
-
-  if (typeof info.library_id === 'string' && info.library_id.trim()) {
-    if (health.library_id !== info.library_id) return false;
-  }
-  if (typeof info.generation === 'string' && info.generation.trim()) {
-    if (health.generation !== info.generation) return false;
-  }
-  if (expectedBinding) {
-    if (info.library_id !== expectedBinding.library_id) return false;
-    if (info.generation !== expectedBinding.generation) return false;
-    if (health.library_id !== expectedBinding.library_id) return false;
-    if (health.generation !== expectedBinding.generation) return false;
-  }
-
-  const healthMemDir =
-    (typeof health.memoryDir === 'string' && health.memoryDir.trim()) ||
-    (typeof health.dshMemoryDir === 'string' && health.dshMemoryDir.trim()) ||
-    '';
-  if (expectedMemoryDir) {
-    const normExpected = resolveRealPathForMatch(expectedMemoryDir);
-    if (managed && !healthMemDir) return false;
-    if (healthMemDir && resolveRealPathForMatch(healthMemDir) !== normExpected) return false;
-    if (
-      typeof info.dshMemoryDir === 'string' &&
-      info.dshMemoryDir.trim() &&
-      resolveRealPathForMatch(info.dshMemoryDir) !== normExpected
-    ) {
-      return false;
-    }
-  }
-  if (
-    typeof info.dshMemoryDir === 'string' &&
-    info.dshMemoryDir.trim() &&
-    healthMemDir &&
-    resolveRealPathForMatch(info.dshMemoryDir) !== resolveRealPathForMatch(healthMemDir)
-  ) {
-    return false;
-  }
-  return true;
-}
-
 export async function probeLiveDaemon(daemonFile, timeoutMsOrOpts = 1500, maybeOpts = {}) {
   const parsed = parseProbeArgs(timeoutMsOrOpts, maybeOpts);
   const info = readDaemonDescriptor(daemonFile);
-  if (!info || !Number.isInteger(info.port) || info.port <= 0 || info.port > 65535) return null;
-  if (typeof info.token !== 'string' || !info.token) return null;
-  if (info.ready === false || predatesBoot(info.startedAt)) return null;
-  if (!isLoopbackHost(info.host)) return null;
+  if (!hasValidIndependentDescriptor(info, parsed)) return null;
 
-  if (parsed.managed) {
-    if (!Number.isInteger(info.pid) || info.pid <= 0 || !isPidAlive(info.pid)) return null;
-  } else if (info.pid !== undefined) {
-    if (!Number.isInteger(info.pid) || info.pid <= 0 || !isPidAlive(info.pid)) return null;
-  }
-
-  if (parsed.expectedBinding) {
-    if (info.library_id !== parsed.expectedBinding.library_id) return null;
-    if (info.generation !== parsed.expectedBinding.generation) return null;
-  }
-  if (
-    parsed.expectedMemoryDir &&
-    typeof info.dshMemoryDir === 'string' &&
-    info.dshMemoryDir.trim() &&
-    resolveRealPathForMatch(info.dshMemoryDir) !== resolveRealPathForMatch(parsed.expectedMemoryDir)
-  ) {
-    return null;
-  }
-
-  const host = formatHostForUrl(info.host || '127.0.0.1');
+  const host = formatHostForUrl(info.host);
   let resp;
   try {
     resp = await fetch(`http://${host}:${info.port}/health`, {
@@ -1215,27 +1008,8 @@ async function stopUnmanagedDaemonForVersion(live, daemonFile, timeoutMs = 1500)
     shutdownOk = false;
   }
 
-  // Avoid signalling unrelated processes: only fall back to SIGTERM for an unmanaged
-  // legacy daemon that explicitly lacks /api/v1/shutdown (HTTP 404) AND is re-verified
-  // on /health with the exact same daemon token and PID.
-  if (!shutdownOk && shutdownResp?.status === 404) {
-    const verified = await probeLiveDaemon(daemonFile, Math.min(timeoutMs, 800));
-    if (
-      verified &&
-      verified.health?.managed !== true &&
-      Number.isInteger(live.pid) &&
-      verified.pid === live.pid &&
-      verified.health?.pid === live.pid &&
-      verified.port === live.port &&
-      verified.token === live.token &&
-      live.pid !== process.pid
-    ) {
-      try {
-        process.kill(live.pid, 'SIGTERM');
-      } catch {
-        // ignore SIGTERM fallback failure
-      }
-    }
+  if (!shutdownOk) {
+    return false;
   }
 
   const stopDeadline = Date.now() + 2500;
@@ -1560,6 +1334,7 @@ function createMcpRequestHandler({ invokeTool }) {
 }
 
 export async function ensureDaemonRunning(cfg, timeoutMs = 20_000) {
+  assertIndependentKernel(cfg);
   const managed = isManagedConfig(cfg);
   if (managed) {
     assertManagedDaemonConfig(cfg);
@@ -1653,17 +1428,17 @@ export async function ensureDaemonRunning(cfg, timeoutMs = 20_000) {
 }
 
 async function runStdioProxyMode(cfg, { initialDaemon = null } = {}) {
+  assertIndependentKernel(cfg);
   const managed = isManagedConfig(cfg);
   const expectedBinding = managed ? normalizeExpectedBinding(cfg) : null;
-  const expectedMemoryDir = getExpectedMemoryDir(cfg);
+  const expectedMemoryDir = getConfiguredMemoryDir(cfg);
   let cachedDaemon =
     initialDaemon &&
-    (!managed ||
-      matchesExpectedDaemon(initialDaemon, initialDaemon.health, {
-        managed,
-        expectedBinding,
-        expectedMemoryDir,
-      }))
+    matchesExpectedDaemon(initialDaemon, initialDaemon.health, {
+      managed,
+      expectedBinding,
+      expectedMemoryDir,
+    })
       ? initialDaemon
       : null;
   let ensurePromise = cachedDaemon
@@ -1678,18 +1453,20 @@ async function runStdioProxyMode(cfg, { initialDaemon = null } = {}) {
 
   const getDaemon = async (forceRefresh = false) => {
     if (!forceRefresh && cachedDaemon) {
-      if (managed) {
-        const cur = readDaemonDescriptor(cfg._daemonFile);
-        const stillCurrent =
-          cur &&
-          cur.pid === cachedDaemon.pid &&
-          cur.port === cachedDaemon.port &&
-          cur.token === cachedDaemon.token &&
-          cur.library_id === expectedBinding.library_id &&
-          cur.generation === expectedBinding.generation;
-        if (!stillCurrent) {
-          cachedDaemon = null;
-        }
+      const cur = readDaemonDescriptor(cfg._daemonFile);
+      const stillCurrent =
+        hasValidIndependentDescriptor(cur, {
+          managed,
+          expectedBinding,
+          expectedMemoryDir,
+        }) &&
+        cur.pid === cachedDaemon.pid &&
+        cur.port === cachedDaemon.port &&
+        cur.token === cachedDaemon.token &&
+        cur.library_id === cachedDaemon.library_id &&
+        cur.generation === cachedDaemon.generation;
+      if (!stillCurrent) {
+        cachedDaemon = null;
       }
       if (cachedDaemon) return cachedDaemon;
     }
@@ -1709,10 +1486,16 @@ async function runStdioProxyMode(cfg, { initialDaemon = null } = {}) {
   };
 
   const callDaemonToolOnce = async (daemon, name, args) => {
-    if (!isLoopbackHost(daemon.host)) {
-      throw new Error('Refusing non-loopback daemon host');
+    if (
+      !hasValidIndependentDescriptor(daemon, {
+        managed,
+        expectedBinding,
+        expectedMemoryDir,
+      })
+    ) {
+      throw new Error('Refusing invalid daemon descriptor');
     }
-    const host = formatHostForUrl(daemon.host || '127.0.0.1');
+    const host = formatHostForUrl(daemon.host);
     const resp = await fetch(`http://${host}:${daemon.port}/api/v1/tool`, {
       method: 'POST',
       headers: {
@@ -1810,14 +1593,22 @@ export async function startDaemonEngineServer({
   onCleanup = null,
   installCrashHandlers = false,
 } = {}) {
+  assertIndependentKernel(cfg);
   const managed = isManagedConfig(cfg);
   const managedInfo = managed ? assertManagedDaemonConfig(cfg) : null;
   const expectedBinding = managedInfo?.binding || null;
+  const configuredMemoryDir = managedInfo?.memoryDir || getConfiguredMemoryDir(cfg);
+  if (!configuredMemoryDir) {
+    const err = createHttpError(
+      400,
+      managed ? 'managed_memory_dir_missing' : 'missing_memory_dir',
+      'Independent Prime Memory requires memoryDir',
+    );
+    if (managed) err.managed = true;
+    throw err;
+  }
   const token = crypto.randomBytes(24).toString('hex');
   const localProxyToken = crypto.randomBytes(24).toString('hex');
-  const native = cfg.kernel === 'independent';
-  if (!native) await import('./esm-shim-register.mjs');
-  const { PrimeMemoryEngine } = await import(native ? './core-engine.mjs' : './engine.mjs');
   const engine = new PrimeMemoryEngine(cfg);
   const listenHost = normalizeListenHost(cfg.daemon?.host, engine.logger);
   const startedAt = Date.now();
@@ -1862,70 +1653,75 @@ export async function startDaemonEngineServer({
         return sendJson(res, 200, completion);
       }
 
-      if (native && !verifyBearerToken(auth, token) && auth.startsWith('Bearer ')) {
+      if (!verifyBearerToken(auth, token) && auth.startsWith('Bearer ')) {
         if (!engine.store?.db) return sendJson(res, 503, { ok: false, error: 'daemon_not_ready' });
-        const project = authorizeProject(engine.store,auth.slice(7));
+        const project = authorizeProject(engine.store, auth.slice(7));
         if (project) {
-          if (req.method==='GET' && url.pathname==='/api/v1/self-check')
-            return sendJson(res,200,projectSelfCheck(engine.store,project));
-          if (req.method!=='POST' || !url.pathname.startsWith('/api/v2/project/'))
-            return sendJson(res,403,{error:'forbidden_route'});
-          const body=await readJsonBody(req,EXTERNAL_API_MAX_BYTES,undefined,true);
-          return sendJson(res,200,projectRequest(engine,auth.slice(7),url.pathname,body));
+          if (req.method === 'GET' && url.pathname === '/api/v1/self-check')
+            return sendJson(res, 200, projectSelfCheck(engine.store, project));
+          if (req.method !== 'POST' || !url.pathname.startsWith('/api/v2/project/'))
+            return sendJson(res, 403, { error: 'forbidden_route' });
+          const body = await readJsonBody(req, EXTERNAL_API_MAX_BYTES, undefined, true);
+          return sendJson(res, 200, projectRequest(engine, auth.slice(7), url.pathname, body));
         }
         if (url.pathname.startsWith('/api/v2/project/')) {
           engine.store.authorize(auth.slice(7));
-          return sendJson(res,403,{error:'project_grant_required'});
+          return sendJson(res, 403, { error: 'project_grant_required' });
         }
         const grant = engine.store.authorize(auth.slice(7));
-        const context = grant.rights.includes('context') && grant.rights.includes('read') &&
-          engine.pluginConfig.mode !== 'off' && engine.pluginConfig.recall.enabled;
+        const context =
+          grant.rights.includes('context') &&
+          grant.rights.includes('read') &&
+          engine.pluginConfig.mode !== 'off' &&
+          engine.pluginConfig.recall.enabled;
         if (req.method === 'GET' && ['/api/v1/self-check', '/health'].includes(url.pathname)) {
-          return sendJson(res, 200, { ok: true, ready: engine.ready, pid: process.pid, ...engine.store.identity(),
-            source_id: grant.source, grant_id: grant.grant_id, capabilities,
-            ...(context?{visible_count:contextCount(engine.store)}:{}),
-            rights: context?grant.rights:grant.rights.filter(r=>r!=='context') });
+          return sendJson(
+            res,
+            200,
+            buildSourceSelfCheckResponse({
+              ready: engine.ready,
+              identity: engine.store.identity(),
+              grant,
+              capabilities,
+              contextAuthorized: context,
+              visibleCount: context ? contextCount(engine.store) : undefined,
+            }),
+          );
         }
         if (req.method !== 'POST') return sendJson(res, 403, { error: 'forbidden_route' });
         const body = await readJsonBody(req, EXTERNAL_API_MAX_BYTES);
-        if (url.pathname === '/api/v2/context' && (!context ||
-            engine.pluginConfig.mode === 'off' || !engine.pluginConfig.recall.enabled)) {
-          return sendJson(res,403,{ error:'context_not_authorized' });
+        if (
+          url.pathname === '/api/v2/context' &&
+          (!context || engine.pluginConfig.mode === 'off' || !engine.pluginConfig.recall.enabled)
+        ) {
+          return sendJson(res, 403, { error: 'context_not_authorized' });
         }
-        if (grant.grant_id!==engine.store.authorize(auth.slice(7)).grant_id)
-          return sendJson(res,401,{error:'unauthorized'});
+        if (grant.grant_id !== engine.store.authorize(auth.slice(7)).grant_id) {
+          return sendJson(res, 401, { error: 'unauthorized' });
+        }
         const [code, result] = hostRequest(engine.store, grant, url.pathname, body);
         return sendJson(res, code, result);
       }
       if (!verifyBearerToken(auth, token)) {
         return sendJson(res, 401, { error: 'unauthorized' });
       }
-      if (native && (/^\/api\/v2\//.test(url.pathname) || url.pathname.startsWith('/api/v1/memory/'))) {
+      if (/^\/api\/v2\//.test(url.pathname) || url.pathname.startsWith('/api/v1/memory/')) {
         return sendJson(res, 403, { error: 'source_grant_required' });
       }
 
       if (req.method === 'GET' && (url.pathname === '/health' || url.pathname === '/api/v1/self-check')) {
-        if (!engine.ready || (native && !engine.store?.db)) {
-          return sendJson(res, 200, {
-            ok: true,
-            ready: false,
-            pid: process.pid,
-            kernel: cfg.kernel,
-            dshMemoryDir: engine.dataDir || cfg.dshMemoryDir || '',
-            memoryDir: engine.dataDir || cfg.memoryDir || cfg.dshMemoryDir || '',
+        const isReady = Boolean(engine.ready && engine.store?.db);
+        return sendJson(
+          res,
+          200,
+          buildDaemonHealthResponse({
+            ready: isReady,
+            selfCheck: isReady ? engine.getSelfCheck() : null,
+            memoryDir: engine.dataDir || configuredMemoryDir,
             codeVersion,
-            ...(managed ? { managed: true } : {}),
-          });
-        }
-        const sc = engine.getSelfCheck();
-        return sendJson(res, 200, {
-          ...sc,
-          pid: process.pid,
-          ready: Boolean(sc.ready),
-          memoryDir: sc.memoryDir || engine.dataDir || cfg.memoryDir || cfg.dshMemoryDir || '',
-          codeVersion,
-          ...(managed ? { managed: true } : {}),
-        });
+            managed,
+          }),
+        );
       }
 
       if (req.method === 'POST' && url.pathname === '/api/v1/shutdown') {
@@ -1964,12 +1760,12 @@ export async function startDaemonEngineServer({
               ? body.arguments
               : {};
         if (
-          (native && engine.store.managed([args,body])) ||
-          WORKSPACE_GUARDED_TOOLS.has(name) &&
-          isExcludedWorkspacePath(
-            [args, args?.workspace_path, body?.workspacePath, body?.cwd],
-            engine.pluginConfig.excludedWorkspaces,
-          )
+          engine.store.managed([args, body]) ||
+          (WORKSPACE_GUARDED_TOOLS.has(name) &&
+            isExcludedWorkspacePath(
+              [args, args?.workspace_path, body?.workspacePath, body?.cwd],
+              engine.pluginConfig.excludedWorkspaces,
+            ))
         ) {
           return sendJson(res, 200, {
             ok: true,
@@ -1985,8 +1781,7 @@ export async function startDaemonEngineServer({
           }
           args.workspacePath = hostWorkspace || toolWorkspace;
         }
-        if (engine.pluginConfig.kernel === 'independent' &&
-            ['session_search','session_read','app_session_search','app_session_read'].includes(name)) {
+        if (['session_search', 'session_read', 'app_session_search', 'app_session_read'].includes(name)) {
           const host = workspaceOf(body);
           const scope = workspaceOf(args);
           const filter = args.source === 'jarvis2' ? workspaceOf({ workspacePath: args.workspace }) : '';
@@ -2026,36 +1821,13 @@ export async function startDaemonEngineServer({
         if (!hasWs && !explicitNone) {
           return sendJson(res, 400, { ok: false, error: 'workspace_required' });
         }
-        if (!native && isExcludedWorkspacePath(body, engine.pluginConfig.excludedWorkspaces)) {
-          return sendJson(res, 200, { ok: true, skipped: true, reason: 'excluded_workspace' });
-        }
         const result = await engine.ingestExternalTurns(body);
-        return sendJson(res, 200, result);
-      }
-
-      if (req.method === 'POST' && url.pathname === '/api/v1/memory/upsert') {
-        const body = await readJsonBody(req, EXTERNAL_API_MAX_BYTES);
-        if (
-          isExcludedWorkspacePath(
-            [body, body?.workspace_path, body?.metadata],
-            engine.pluginConfig.excludedWorkspaces,
-          )
-        ) {
-          return sendJson(res, 200, { ok: true, skipped: true, reason: 'excluded_workspace' });
-        }
-        const result = await engine.upsertExternalMemory(body);
-        return sendJson(res, 200, result);
-      }
-
-      if (req.method === 'POST' && url.pathname === '/api/v1/memory/retire') {
-        const body = await readJsonBody(req, EXTERNAL_API_MAX_BYTES);
-        const result = await engine.retireExternalMemory(body);
         return sendJson(res, 200, result);
       }
 
       if (req.method === 'POST' && url.pathname === '/hook/session-start') {
         const body = await readJsonBody(req);
-        if (native ? engine.excluded(body) : isExcludedWorkspacePath(body, engine.pluginConfig.excludedWorkspaces)) {
+        if (engine.excluded(body)) {
           return sendJson(res, 200, {});
         }
         const result = await engine.handleSessionStart(body, commit => res.once('finish', commit));
@@ -2065,7 +1837,7 @@ export async function startDaemonEngineServer({
 
       if (req.method === 'POST' && url.pathname === '/hook/pre-invocation') {
         const body = await readJsonBody(req);
-        if (native ? engine.excluded(body) : isExcludedWorkspacePath(body, engine.pluginConfig.excludedWorkspaces)) {
+        if (engine.excluded(body)) {
           return sendJson(res, 200, {});
         }
         // A cancelled client must not consume a revision it never received.
@@ -2076,7 +1848,7 @@ export async function startDaemonEngineServer({
 
       if (req.method === 'POST' && url.pathname === '/hook/stop') {
         const body = await readJsonBody(req);
-        if (native ? engine.excluded(body) : isExcludedWorkspacePath(body, engine.pluginConfig.excludedWorkspaces)) {
+        if (engine.excluded(body)) {
           return sendJson(res, 200, {});
         }
         sendJson(res, 200, {});
@@ -2097,7 +1869,7 @@ export async function startDaemonEngineServer({
 
       return sendJson(res, 404, { error: 'not_found' });
     } catch (err) {
-      if (native && err?.code?.startsWith('ERR_SQLITE')) return sendJson(res, 503, { ok: false, error: 'storage_unavailable' });
+      if (err?.code?.startsWith('ERR_SQLITE')) return sendJson(res, 503, { ok: false, error: 'storage_unavailable' });
       const status = Number.isInteger(err?.statusCode) ? err.statusCode : 500;
       const safeMessage = redactLogText(err?.message || 'Internal error');
       if (status >= 500) {
@@ -2128,8 +1900,8 @@ export async function startDaemonEngineServer({
   });
 
   const cleanupDaemonState = () => {
-    if (native && publishedHostDescriptor) {
-      const endpoint = path.join(engine.dataDir, 'prime-host.json');
+    if (publishedHostDescriptor) {
+      const endpoint = path.join(engine.dataDir, HOST_DESCRIPTOR_FILE);
       try {
         const old = JSON.parse(fs.readFileSync(endpoint, 'utf8'));
         if (old.pid === process.pid && old.port === boundPort) fs.unlinkSync(endpoint);
@@ -2158,7 +1930,7 @@ export async function startDaemonEngineServer({
   const onProcessExit = () => {
     cleanupDaemonState();
     try {
-      if (native) engine.store?.close?.();
+      engine.store?.close?.();
     } catch {
       // ignore
     }
@@ -2168,7 +1940,7 @@ export async function startDaemonEngineServer({
     crashing = true;
     cleanupDaemonState();
     try {
-      if (native) engine.store?.close?.();
+      engine.store?.close?.();
     } catch {
       // ignore
     }
@@ -2205,7 +1977,7 @@ export async function startDaemonEngineServer({
   try {
     await new Promise((resolve, reject) => {
       httpServer.once('error', reject);
-      httpServer.listen(cfg.daemon.port || 0, listenHost, resolve);
+      httpServer.listen(cfg.daemon?.port || 0, listenHost, resolve);
     });
 
     const addr = httpServer.address();
@@ -2215,32 +1987,39 @@ export async function startDaemonEngineServer({
 
     writeDaemonState = () => {
       const sc = engine.getSelfCheck();
-      if (native) {
-        publishedHostDescriptor = true;
-        atomicWriteTextSync(
-          path.join(engine.dataDir, 'prime-host.json'),
-          JSON.stringify({ ...engine.store.identity(), ready: engine.ready, port, host: listenHost, pid: process.pid }),
-          { mode: 0o600 },
-        );
-      }
+      const identity = engine.store.identity();
+      publishedHostDescriptor = true;
+      atomicWriteTextSync(
+        path.join(engine.dataDir, HOST_DESCRIPTOR_FILE),
+        JSON.stringify(
+          buildHostDescriptor({
+            identity,
+            ready: engine.ready,
+            port,
+            host: listenHost,
+            pid: process.pid,
+          }),
+        ),
+        { mode: 0o600 },
+      );
       publishedDescriptor = true;
       atomicWriteTextSync(
         cfg._daemonFile,
         `${JSON.stringify(
-          {
+          buildDaemonDescriptor({
             port,
             host: listenHost,
             token,
             pid: process.pid,
-            ready: Boolean(engine.ready),
+            ready: engine.ready,
             codeVersion,
-            ...(native ? engine.store.identity() : {}),
+            identity,
             configPath: sc.configPath,
-            dshMemoryDir: sc.dshMemoryDir,
+            memoryDir: sc.memoryDir,
             soulDataDir: sc.soulDataDir,
             excludedWorkspaces: sc.excludedWorkspaces,
             startedAt,
-          },
+          }),
           null,
           2,
         )}\n`,
@@ -2357,19 +2136,9 @@ export function handleFatalStartupError(err, opts = {}) {
     process.stderr.write(`${formatRedactedCrashSummary('startup_error', err)}\n`);
     process.exit(1);
   }
-  if (err?.code === 'ENGINE_PACKAGE_MISSING' || /dsh-prime-memory/i.test(String(err?.message || ''))) {
-    process.stderr.write(
-      `[agy-prime-memory] Startup failed: core engine package (dsh-prime-memory) is missing or incomplete.\n` +
-        `[agy-prime-memory] Details: ${redactLogText(err?.message || err)}\n` +
-        `[agy-prime-memory] Fix:\n` +
-        `  1. Run \`npm install\` or \`node ./scripts/setup.mjs --target=data\` in the plugin directory; or\n` +
-        `  2. Set \`dshPrimeMemoryPkg\` in config.json to a valid dsh-prime-memory installation path.\n`,
-    );
-  } else {
-    process.stderr.write(
-      `[agy-prime-memory] Fatal startup error: ${redactLogText(err?.stack || err?.message || err)}\n`,
-    );
-  }
+  process.stderr.write(
+    `[agy-prime-memory] Fatal startup error: ${redactLogText(err?.stack || err?.message || err)}\n`,
+  );
   process.exit(1);
 }
 
@@ -2537,6 +2306,7 @@ export async function runServerMain() {
   }
 
   const cfg = loadPluginConfig();
+  assertIndependentKernel(cfg);
   if (isManagedConfig(cfg)) {
     assertManagedDaemonConfig(cfg);
   }
@@ -2551,7 +2321,7 @@ export async function runServerMain() {
 
   if (forceStandalone && !httpOnly) {
     const lockFile =
-      cfg._lockFile || path.join(cfg.dshMemoryDir, 'agy-prime-memory-daemon.lock');
+      cfg._lockFile || path.join(getConfiguredMemoryDir(cfg), 'agy-prime-memory-daemon.lock');
     const lockRes = await acquireStandaloneLock(cfg, lockFile);
     if (!lockRes.acquired) {
       if (lockRes.existingDaemon) {

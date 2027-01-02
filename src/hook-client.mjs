@@ -1,10 +1,13 @@
-import fs from 'node:fs';
 import {
   loadPluginConfig,
-  formatHostForUrl,
-  predatesBoot,
   isExcludedWorkspacePath,
 } from './config.mjs';
+import {
+  formatHostForUrl,
+  getConfiguredMemoryDir,
+  isValidHookDaemonDescriptor,
+  readDaemonDescriptor,
+} from './host-contract.mjs';
 
 /**
  * Ultra-lightweight fail-open hook client for Antigravity hooks.json.
@@ -47,7 +50,12 @@ async function readStdin() {
 
 function loadHookConfig() {
   const cfg = loadPluginConfig();
-  return { daemonFile: cfg._daemonFile, excludedWorkspaces: cfg.excludedWorkspaces, binding: cfg.libraryBinding };
+  return {
+    daemonFile: cfg._daemonFile,
+    memoryDir: getConfiguredMemoryDir(cfg),
+    excludedWorkspaces: cfg.excludedWorkspaces,
+    binding: cfg.libraryBinding,
+  };
 }
 
 function isExcludedWorkspace(payload, excludedList) {
@@ -63,7 +71,7 @@ async function main() {
     failOpen();
   }
 
-  const { daemonFile, excludedWorkspaces, binding } = loadHookConfig();
+  const { daemonFile, memoryDir, excludedWorkspaces, binding } = loadHookConfig();
   if (isExcludedWorkspace(payload, excludedWorkspaces)) {
     failOpen();
   }
@@ -75,19 +83,9 @@ async function main() {
     }
   }
 
-  if (!fs.existsSync(daemonFile)) failOpen();
-
-  let daemon;
-  try {
-    daemon = JSON.parse(fs.readFileSync(daemonFile, 'utf8'));
-  } catch {
+  const daemon = readDaemonDescriptor(daemonFile);
+  if (!isValidHookDaemonDescriptor(daemon, { binding, expectedMemoryDir: memoryDir })) {
     failOpen();
-  }
-  if (!daemon?.port || !daemon?.token) failOpen();
-  if (binding) {
-    if (!daemon.ready || predatesBoot(daemon.startedAt) || daemon.library_id !== binding.library_id || daemon.generation !== binding.generation ||
-        daemon.host !== '127.0.0.1' || !Number.isSafeInteger(daemon.pid) || daemon.pid <= 0) failOpen();
-    try { process.kill(daemon.pid, 0); } catch { failOpen(); }
   }
 
   const timeoutMs = eventName === 'stop' ? 600 : eventName === 'session-start' ? 1500 : 1800;

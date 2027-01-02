@@ -923,21 +923,9 @@ function renderOverviewTab() {
   const st = ov.status;
   const c = st.counts;
   const rum = st.ruminate || {};
-  const dsh = ov.dshRunning || { running: false, processes: [] };
   const pct = rum.total > 0 ? Math.min(100, Math.round(((rum.done || 0) / rum.total) * 100)) : 0;
 
   return `
-    ${
-      dsh.running
-        ? `<div class="banner warn">
-             <span class="banner-dot"></span>
-             <div>
-               <strong>检测到 DSH 正在运行</strong>（${esc(dsh.processes.join(', '))}）。只读召回与浏览完全安全；若需执行后台蒸馏或反刍刷新，建议避开与 DSH 同时写入同一记忆库。
-             </div>
-           </div>`
-        : ''
-    }
-
     ${
       st.vectorsReady === false && st.embedding?.needsSetup
         ? `<div class="banner info">
@@ -1872,7 +1860,7 @@ function renderSettingsTab() {
         <div class="field-row" style="margin-bottom: 10px;">
           <div>
             <div>启用后台自动蒸馏 (distill.enabled)</div>
-            <div class="field-help">关闭即为纯只读模式，可与 DSH 安全同开</div>
+            <div class="field-help">关闭后暂停后台自动蒸馏，仍可检索已有记忆。</div>
           </div>
           <input type="checkbox" id="cfg-distill-enabled" ${d.distill.enabled ? 'checked' : ''} />
         </div>

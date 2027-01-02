@@ -28,11 +28,25 @@ test('clean install, offline hook, hard stop, recovery, grant and restore withou
     fs.rmSync(root,{recursive:true,force:true,maxRetries:5});
   });
   const plugin = path.join(root,'plugin');
+  const dshDecoy = path.join(root,'nonexistent');
+  const decoyMarker = path.join(root,'decoy-loaded.marker');
+  const decoyPkgDir = path.join(dshDecoy,'profiles','desktop','node_modules','dsh-prime-memory','dist');
+  fs.mkdirSync(path.join(dshDecoy,'memory','records'),{recursive:true});
+  fs.writeFileSync(path.join(dshDecoy,'memory','memory.db'),'legacy-decoy','utf8');
+  fs.mkdirSync(decoyPkgDir,{recursive:true});
+  fs.writeFileSync(
+    path.join(decoyPkgDir,'index.js'),
+    `import fs from 'node:fs'; fs.writeFileSync(${JSON.stringify(decoyMarker)}, 'loaded'); throw new Error('legacy decoy imported');\n`,
+    'utf8',
+  );
   execFileSync(process.execPath,['scripts/pack-core.mjs',plugin],{ windowsHide:true });
   childOpts.cwd = plugin;
   env.PLUGIN_ROOT = plugin;
-  for (const file of ['src/engine.mjs','src/runtime-setup.mjs','scripts/setup-legacy.mjs','node_modules']) {
-    assert.equal(fs.existsSync(path.join(plugin,file)),false);
+  for (const file of ['src/host-contract.mjs','src/esm-shim-register.mjs']) {
+    assert.equal(fs.existsSync(path.join(plugin,file)),true,`missing ${file}`);
+  }
+  for (const file of ['src/engine.mjs','src/runtime-setup.mjs','src/esm-shim.mjs','scripts/setup-legacy.mjs','scripts/migrate.mjs','archive','node_modules']) {
+    assert.equal(fs.existsSync(path.join(plugin,file)),false,`unexpected ${file}`);
   }
   fs.writeFileSync(env.AGY_PRIME_MEMORY_CONFIG, JSON.stringify({kernel:'independent',memoryDir:library}));
   const run = (...args) => execFileSync(process.execPath,args,{...childOpts,encoding:'utf8',timeout:10000});
@@ -94,4 +108,6 @@ test('clean install, offline hook, hard stop, recovery, grant and restore withou
   assert.equal(command('status',dest).records.some(r=>r.state==='active'),false);
   assert.equal(fs.existsSync(path.join(root,'data','runtime')),false);
   assert.equal(fs.existsSync(path.join(root,'node_modules')),false);
+  assert.equal(fs.existsSync(path.join(plugin,'node_modules')),false);
+  assert.equal(fs.existsSync(decoyMarker),false);
 });

@@ -164,7 +164,7 @@ async function shutdownRoleDaemon(roleDir) {
     return;
   }
   const pid = Number.isInteger(desc?.pid) ? desc.pid : null;
-  if (!pid || !isPidAlive(pid)) return;
+  if (!pid || pid === process.pid || !isPidAlive(pid)) return;
   if (typeof desc?.host === 'string' && Number.isInteger(desc?.port) && typeof desc?.token === 'string') {
     await new Promise((resolve) => {
       const req = http.request(
@@ -290,6 +290,7 @@ function createDualFixture(t, opts = {}) {
     await shutdownRoleDaemon(primary.roleDir);
     await shutdownRoleDaemon(personal.roleDir);
     for (const pid of trackedPids) {
+      if (!pid || pid === process.pid) continue;
       if (isPidAlive(pid)) {
         try {
           process.kill(pid, 'SIGKILL');
@@ -1238,4 +1239,149 @@ test('format 1 pair survives J1 CLI registration attempts before and after a ful
   }
   fs.unlinkSync(paused);
   await start(old);
+});
+
+test('probeRoleDaemon rejects conflicting memoryDir/dshMemoryDir or bad descriptor kernel, and accepts valid dshMemoryDir alias', async (t) => {
+  const f = createDualFixture(t);
+  const spec = supInternal.validateBothRoles(f.root).primary;
+  assert.equal(spec.ok, true);
+
+  const token = 'test-supervisor-contract-token-123456';
+  let healthPayload = {};
+  const server = http.createServer((req, res) => {
+    if (req.url === '/health' && req.headers.authorization === `Bearer ${token}`) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(healthPayload));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => server.close(() => resolve())));
+  const { port } = server.address();
+
+  const baseDesc = {
+    pid: process.pid,
+    startedAt: Date.now(),
+    host: '127.0.0.1',
+    port,
+    token,
+    ready: true,
+    configPath: spec.configPath,
+    library_id: spec.libraryBinding.library_id,
+    generation: spec.libraryBinding.generation,
+  };
+  const baseHealth = {
+    ok: true,
+    ready: true,
+    kernel: 'independent',
+    pid: process.pid,
+    configPath: spec.configPath,
+    library_id: spec.libraryBinding.library_id,
+    generation: spec.libraryBinding.generation,
+  };
+
+  const writeDesc = (obj) => {
+    fs.writeFileSync(spec.daemonFile, JSON.stringify(obj), 'utf8');
+  };
+
+  try {
+    // 1. Descriptor memoryDir vs dshMemoryDir conflict -> rejected
+    healthPayload = { ...baseHealth, memoryDir: spec.memoryDir };
+    writeDesc({ ...baseDesc, memoryDir: spec.memoryDir, dshMemoryDir: f.personal.roleDir });
+    let res = await supInternal.probeRoleDaemon(spec, 2000);
+    assert.equal(res.ok, false);
+    assert.equal(res.status, 'mismatch');
+    assert.equal(res.reason, 'descriptor_memory_dir_mismatch');
+
+    // 2. Descriptor empty dshMemoryDir alongside valid memoryDir -> rejected
+    writeDesc({ ...baseDesc, memoryDir: spec.memoryDir, dshMemoryDir: '' });
+    res = await supInternal.probeRoleDaemon(spec, 2000);
+    assert.equal(res.ok, false);
+    assert.equal(res.status, 'mismatch');
+    assert.equal(res.reason, 'descriptor_memory_dir_mismatch');
+
+    // 3. Descriptor explicit non-independent kernel -> rejected
+    writeDesc({ ...baseDesc, kernel: 'legacy', memoryDir: spec.memoryDir });
+    res = await supInternal.probeRoleDaemon(spec, 2000);
+    assert.equal(res.ok, false);
+    assert.equal(res.status, 'mismatch');
+    assert.equal(res.reason, 'descriptor_kernel_mismatch');
+
+    // 4. Health memoryDir vs dshMemoryDir conflict -> rejected
+    writeDesc({ ...baseDesc, memoryDir: spec.memoryDir });
+    healthPayload = { ...baseHealth, memoryDir: spec.memoryDir, dshMemoryDir: f.personal.roleDir };
+    res = await supInternal.probeRoleDaemon(spec, 2000);
+    assert.equal(res.ok, false);
+    assert.equal(res.status, 'mismatch');
+    assert.equal(res.reason, 'health_memory_dir_mismatch');
+
+    // 5. Legitimate dshMemoryDir alias only (no kernel in descriptor, independent kernel in health) -> accepted
+    writeDesc({ ...baseDesc, dshMemoryDir: spec.memoryDir });
+    healthPayload = { ...baseHealth, dshMemoryDir: spec.memoryDir };
+    res = await supInternal.probeRoleDaemon(spec, 2000);
+    assert.equal(res.ok, true);
+    assert.equal(res.reason, 'healthy');
+
+    // 6. Both memoryDir and dshMemoryDir present and matching -> accepted
+    writeDesc({ ...baseDesc, memoryDir: spec.memoryDir, dshMemoryDir: spec.memoryDir });
+    healthPayload = { ...baseHealth, memoryDir: spec.memoryDir, dshMemoryDir: spec.memoryDir };
+    res = await supInternal.probeRoleDaemon(spec, 2000);
+    assert.equal(res.ok, true);
+    assert.equal(res.reason, 'healthy');
+  } finally {
+    fs.rmSync(spec.daemonFile, { force: true });
+  }
+});
+
+test('validateRoleSpec rejects legacy config fields without spending restart attempts and allows sessions.includeDsh=false', async (t) => {
+  const f = createDualFixture(t);
+  const primaryCfgPath = path.join(f.root, 'primary.json');
+  const baseCfg = JSON.parse(fs.readFileSync(primaryCfgPath, 'utf8'));
+
+  const legacyCases = [
+    { dshMemoryDir: path.join(f.sandbox, 'legacy-dsh') },
+    { dshPrimeMemoryPkg: path.join(f.sandbox, 'legacy-pkg') },
+    { sessions: { includeDsh: true } },
+    { sessions: { includeDsh: 'yes' } },
+  ];
+
+  for (const extra of legacyCases) {
+    fs.writeFileSync(primaryCfgPath, JSON.stringify({ ...baseCfg, ...extra }, null, 2), 'utf8');
+    const { specs } = supInternal.validateBothRolesDetailed(f.root);
+    assert.equal(specs.primary.ok, false);
+    assert.equal(specs.primary.reason, 'legacy_config_unsupported');
+    assert.equal(specs.personal.ok, true);
+  }
+
+  // Explicit sessions.includeDsh: false remains valid.
+  fs.writeFileSync(
+    primaryCfgPath,
+    JSON.stringify({ ...baseCfg, sessions: { includeDsh: false } }, null, 2),
+    'utf8',
+  );
+  const { specs: allowedSpecs } = supInternal.validateBothRolesDetailed(f.root);
+  assert.equal(allowedSpecs.primary.ok, true);
+  assert.equal(allowedSpecs.primary.reason, 'valid');
+
+  // Legacy field in primary.json must fail preflight and never spawn or spend a restart attempt.
+  fs.writeFileSync(
+    primaryCfgPath,
+    JSON.stringify({ ...baseCfg, dshMemoryDir: path.join(f.sandbox, 'legacy-dsh') }, null, 2),
+    'utf8',
+  );
+  const sup = spawnSupervisor(f.root, f.env);
+  f.trackSupervisor(sup.child);
+  const st = await waitForStatus(
+    f.root,
+    (s) => s.roles?.primary?.reason === 'legacy_config_unsupported' && s.roles?.personal?.state === 'ok',
+    15_000,
+  );
+  f.trackPid(st.roles.personal.pid);
+  assert.equal(st.ready, false);
+  assert.equal(st.roles.primary.ok, false);
+  assert.equal(st.roles.primary.pid, null);
+  assert.equal(st.roles.primary.restartCount, 0);
+  assert.equal(fs.existsSync(path.join(f.primary.roleDir, 'agy-prime-memory-daemon.json')), false);
 });

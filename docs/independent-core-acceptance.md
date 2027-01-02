@@ -1,8 +1,8 @@
 # 独立内核对抗式验收清单
 
-[回到设计与迁移计划](independent-core.md) · [当前版本的测试入口](../architecture.md#改动入口)
+[回到设计与迁移计划](independent-core.md) · [当前版本的测试入口](../architecture.md#改动与验证入口)
 
-**用途**　将正式切换、独立内核回归与早期模型试验分开记录。新一轮关于 Markdown 管理方的八项问题见[项目记忆复核](project-memory-review.md)，不与下文旧内核场景编号混用。
+**用途**　将 2027-01-02 历史切换快照、独立内核回归与早期模型试验分开记录。新一轮关于 Markdown 管理方的八项问题见[项目记忆复核](project-memory-review.md)，不与下文旧内核场景编号混用。项目新版仅支持独立内核，主包验证不含旧 DSH 迁移；旧迁移工具与专测已冻结至 `archive/dsh/`。
 
 ## 正式切换记录
 
@@ -26,19 +26,19 @@ Windows 上使用 Node.js 24.22.3、库格式 1、临时 SQLite 文件、回环 
 
 | 范围 | 真实代码检查 | 结果与限制 |
 | --- | --- | --- |
-| 01、03 | [事件排列](../test/verify-orders.mjs) 分别运行 120 种顺序，每种都关闭并重开主库 | 拒绝组没有进入提取器，取消后不存在有效旧创建。另以[旧适配器](../test/verify-lifecycle.mjs)重测拆包积压与重启，提取器只收到允许组 |
+| 01、03 | [事件排列](../test/verify-orders.mjs) 分别运行 120 种顺序，每种都关闭并重开主库 | 拒绝组没有进入提取器，取消后不存在有效旧创建（历史对照基线曾以旧版生命周期测试复核拆包积压与重启，旧适配器现已移除） |
 | 02 | SecondBrain 的 test_prime_memory_bridge.py 使用真实队列与模拟 HTTP，覆盖晚到的保存成功、失败、离线和 24 种回执顺序 | 新撤回仍会发送。同一尝试的重复离线回调不再二次退避。升级时保留旧队列的未知投递状态，即使随后有未发送的编辑，也不能直接丢弃撤回。宿主仍走原有 v1 传输 |
 | 04 | [恢复测试](../test/verify-recovery.mjs) 校验缺段、尾部证明、移动和克隆。[干净目录](../test/verify-clean.mjs) 通过强制结束子进程验证取消标记、Hook 和重启回执 | 缺证据时限制访问。有连续证明时被更新的旧记录仍受隔离。尚未模拟磁盘断电或跨设备介质损坏 |
 | 05 至 08 | [服务与存储](../test/verify-core.mjs) 注入 SQLite 失败，交错撤回、恢复、时效变化、授权变化、模型迟到和手动操作。通过回环 HTTP 记录模型实际收到的轮次 | 修复关闭模型时登记待办、空摘要跨生效边界不刷新、手动遗忘保留旧轮次和普通添加绕过偏好撤回。提取器仅收到 2、3。模型只允许原文摘录，暂不发布自由改写或多来源合并 |
 
 ### 第二阶段独立库验收
 
-在完整仓库执行 `npm run test:phase2`。每项只使用临时目录、合成记录和回环服务，宿主端运行实际 TypeScript 与 Python 模块。配置和命令见[联调手册](native.md#第二阶段联调)。
+主包执行 `npm run test:phase2`（覆盖独立内核与双宿主联调，不含迁移）。每项只使用临时目录、合成记录和回环服务，宿主端运行实际 TypeScript 与 Python 模块。配置和命令见[联调手册](native.md#联调与三宿主接入)。历史旧库迁移与跨格式回退专测已冻结至 `archive/dsh/`，仅在归档目录内执行 `npm run test:migration`。
 
 | 入口 | 对抗场景与验收结果 |
 | --- | --- |
 | [宿主](../test/verify-hosts.mjs) | Jarvis 保存回包丢失后使用原操作确认。离线遗忘立即在本机停用，远端另行恢复后，旧撤回回执不能再次报成功。暂停或切库保留本机提醒，换资料不继承。SecondBrain 创建已提交后丢失回包，撤回仍可完成。移除授权后读写都不能转回旧链路 |
-| [旧库](../test/verify-migration.mjs) | 旧引擎写出真实表与 JSONL。核对历史回执、偏好拆分、撤回与外部键映射；支持 Jarvis 2.0 v1 `save_bindings` 空指纹墓碑、`receipts.retired=1` 与 `retired_preferences` 并拦截状态冲突（CE-7b）。共享索引强制独立库绑定证明，拒绝仅正文哈希或仅 `indexBinding` 激活，提供兼容性演练 `rehearsal` 与可逆隔离 `quarantineUnboundHistory` + `verify-history --promote`（CE-1）。`rollback()` 在冻结前于独占事务原子校验 `guards`/暂停/任务/隔离/证据变化/目标存在/旧包，失败不冻结原库；冻结后写失败提供 `rollback-abort`（仅限发布点前）与 `rollback-retry` 且已发布冻结不可解开（CE-2）。`recordsOnly` 0 轮回迁保持 `records_only` 并区分切后原生轮次（CE-8） |
+| 历史旧库归档（`archive/dsh/`，原 `verify-migration.mjs`） | 历史验收曾覆盖旧引擎表与 JSONL 核对、Jarvis 2.0 v1 `save_bindings` 空指纹墓碑 / `receipts.retired=1` / `retired_preferences` 及冲突拦截（CE-7b）、共享索引独立库绑定证明与 `rehearsal` / `quarantineUnboundHistory` + `verify-history --promote`（CE-1）、`rollback()` 冻结前原子校验与 `rollback-abort` / `rollback-retry`（CE-2）、以及 `recordsOnly` 回迁来源区分（CE-8）。相关代码与测试已冻结至 `archive/dsh/` |
 | [检索、学习与换权](../test/verify-core.mjs) | 模拟向量服务离线和迟到，核对实际请求范围。向量配置变化保留学习待办。模型摘录同时匹配原文和获准发送的完整语句，小数点、截断、改写和撤回均有回归。同库同代同源轮换 `grant_id` 后旧令牌立即返 401，新授权可凭原操作回执（`operations/resolve` 对 `rejected`/`cancelled` 亦返回 HTTP 200 与 `ok:true`）、原 ID 与原修订安全撤回、更新或取消未确认创建，越权/错库/错代/修订冲突严格拒绝 |
 
 上述自动化只运行在隔离环境，向量测试使用确定性回环服务，不衡量在线模型质量。正式切换的范围见页首。下文保留旧版历史基线。
@@ -68,13 +68,13 @@ Windows 上使用 Node.js 24.22.3、库格式 1、临时 SQLite 文件、回环 
 
 ### 旧实现复现
 
-- **01** 在 PM `84bfbe5` 中沿用[生命周期测试](../test/verify-lifecycle.mjs)的提取器替身，延迟首批的 `onTurnDone`。拒绝发言和回复合并投递时，待提取轮次为 `[2,3]`。拆包积压和积压后重启时均为 `[2,3,5]`。另一次检查中，拒绝语位于归档截断点之后时，允许和拒绝两条输入的归档正文相同。不能据此推断学习资格。
+- **01** 在 PM `84bfbe5` 中沿用旧版生命周期测试（`verify-lifecycle.mjs`）的提取器替身，延迟首批的 `onTurnDone`。拒绝发言和回复合并投递时，待提取轮次为 `[2,3]`。拆包积压和积压后重启时均为 `[2,3,5]`。另一次检查中，拒绝语位于归档截断点之后时，允许和拒绝两条输入的归档正文相同。不能据此推断学习资格。
 - **02** 在 SecondBrain `a92106021bf` 的内存 SQLite 队列上运行真实的 `drain_queue`，用模拟写入响应控制顺序。保存请求返回前入队撤回，最终只发出了保存，撤回却被标为 `synced`，第二轮发送数为零。宿主必须独立验证回执归属。
-- 上述两个复现用例已纳入本轮回归。原版结果保留供对照。
+- 上述两个历史复现基线保留供对照。
 
-### 旧库副本与回退验收
+### 旧库副本与回退验收（历史基线，工具已冻结至 `archive/dsh/`）
 
-按[离线演练步骤](native.md#从旧库副本导入)准备可信的一致副本。保持输入只读，在三个不同的新目录完成旧格式导入、冻结后导出和再次导入。合成用例见 [verify-migration.mjs](../test/verify-migration.mjs)。真实数据只在本机核对，报告只记汇总结果。
+下表记录历史旧 DSH 库导入与跨格式回退的验收条件；相关脚本与专测已整体冻结至 `archive/dsh/`（详见 `archive/dsh/README.md`），不作为主包运行或日常恢复入口。真实数据只在本机核对，公开报告只记汇总结果。
 
 | 验收对象 | 通过条件 |
 | --- | --- |
